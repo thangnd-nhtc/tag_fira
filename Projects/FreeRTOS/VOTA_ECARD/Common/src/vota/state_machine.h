@@ -43,6 +43,7 @@ void handle_FiraState_Timer(void);
 
 void handle_DefaultState_Loop();
 void handle_DefaultState_Timer();
+void default_state_clear_pending_tx(void);
 
 //***********************************
 

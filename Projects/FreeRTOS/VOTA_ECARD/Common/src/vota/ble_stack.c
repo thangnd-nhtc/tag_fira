@@ -225,6 +225,11 @@ void scan_evt_handler(scan_evt_t const * p_scan_evt)
 
             // Parse all received advertising packets (no name filter used)
             beacon_data_parse(p_scan_evt->params.p_not_found);
+            if (STATE != REF_STATE || flag.ble.ack || flag.ble.request.cmd != 0xFF ||
+                flag.flash.update || flag.uwb.config_update)
+            {
+                vota_main_task_wake();
+            }
             break;
         }
         case NRF_BLE_SCAN_EVT_SCAN_TIMEOUT:

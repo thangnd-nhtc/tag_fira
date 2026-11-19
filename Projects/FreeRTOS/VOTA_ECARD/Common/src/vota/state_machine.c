@@ -315,6 +315,7 @@ static void update_State_Loop()
 
                 case STATE_TWR:      
                 { 
+                    default_state_clear_pending_tx();
                     flag.state.twr = true;
                     time_out_twr = 0;
 
@@ -323,6 +324,7 @@ static void update_State_Loop()
 
                 case STATE_FIRA:
                 {
+                    default_state_clear_pending_tx();
                     flag.state.fira = true;
                     time_out_fira = 0;
 

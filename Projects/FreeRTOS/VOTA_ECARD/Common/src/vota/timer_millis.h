@@ -34,5 +34,6 @@ void wakeup_timer_init(void);
 void wakeup_timer_set(uint16_t TIMER_SET);
 
 void wakeup_timeout_handler(void *p_context);
+void vota_main_task_wake(void);
 
 #endif // TIMER_MILLIS_H__

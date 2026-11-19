@@ -115,6 +115,8 @@ void button_event_handler(nrf_drv_gpiote_pin_t pin, nrf_gpiote_polarity_t action
 
         m_btn.press = false;
     }
+
+    vota_main_task_wake();
 }
 
 /*

@@ -30,13 +30,13 @@ void charge_timer_task(void)
     {
         flag.charge = 0;
 
-        if (!flag_rtt.led && !flag.state.identify) 
+        if (!flag_rtt.led && !flag.state.identify && !flag.state.fira) 
         { 
             LED2_OFF();
         }
 
-        // Turn off LED1 only if no other high-priority tasks (SOS/Identify/TX) are using it
-        if (!flag_rtt.led && !flag.state.sos && !flag.state.tx) 
+        // Turn off LED1 only if no other high-priority tasks (SOS/Identify/TX/FiRa) are using it
+        if (!flag_rtt.led && !flag.state.sos && !flag.state.tx && !flag.state.fira) 
         { 
             LED1_OFF();
         }
@@ -49,12 +49,12 @@ void charge_timer_task(void)
         {
             flag.charge = 1;
 
-            if(!flag.state.airplan && !flag.state.sos && !flag.state.tx)
+            if(!flag.state.airplan && !flag.state.sos && !flag.state.tx && !flag.state.fira)
             {
                 LED1_ON();  // Charging: RED (Typically LED1)
             }
 
-            if (!flag.state.identify) 
+            if (!flag.state.identify && !flag.state.fira) 
             { 
                 LED2_OFF();
             }
@@ -65,12 +65,12 @@ void charge_timer_task(void)
         {
             flag.charge = 2;  
 
-            if(!flag.state.airplan && !flag.state.identify)
+            if(!flag.state.airplan && !flag.state.identify && !flag.state.fira)
             {
                 LED2_ON();  // Full: GREEN (Typically LED2)
             }
 
-            if (!flag.state.sos && !flag.state.identify && !flag.state.tx) 
+            if (!flag.state.sos && !flag.state.identify && !flag.state.tx && !flag.state.fira) 
             { 
                 LED1_OFF();
             }
@@ -110,6 +110,7 @@ void charger_pin_interrupt_handler(nrf_drv_gpiote_pin_t pin, nrf_gpiote_polarity
 
         m_batt.percent_ref = 1;
         tx_tag.Data.TAG.Battery = m_batt.percent_ref;
+        vota_main_task_wake();
     } 
 }
 

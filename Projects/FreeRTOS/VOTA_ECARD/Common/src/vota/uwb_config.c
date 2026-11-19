@@ -151,6 +151,10 @@ void uwb_config_update()
             // Successfully updated; clear the flag to prevent redundant updates
             flag.uwb.config_update = false;
 
+            #if (DEVICE == VOTA_ECARD)
+                dwt_entersleep(DWT_DW_IDLE);
+            #endif
+
             printf_TRILE(">>> [DW_IC]: CONFIG UPDATED SUCCESSFULLY <<<\n");
         }
     }

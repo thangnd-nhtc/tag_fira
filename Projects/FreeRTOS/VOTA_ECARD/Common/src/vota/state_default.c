@@ -8,6 +8,12 @@ static uint32_t cnt_sleep_mode = 0;
 static uint32_t last_tick    = 0;
 static uint32_t current_tick = 0;
 static bool s_sleep_logged   = false;
+static volatile bool s_default_uwb_tx_due = false;
+
+void default_state_clear_pending_tx(void)
+{
+    s_default_uwb_tx_due = false;
+}
 
 static void sys_transmit_terminal_alert()
 {
@@ -34,6 +40,45 @@ void handle_DefaultState_Loop()
     // --- Phase 1: Background System Tasks ---
     flash_loop_task();   // Handle pending Flash write/read operations
     uwb_config_update(); // Synchronize UWB hardware with current software settings
+
+    #if (DEVICE == VOTA_ECARD)
+    /* Execute scheduled UL-TDoA TX from vota_main_task (single owner of UWB SPI bus). */
+    if (s_default_uwb_tx_due)
+    {
+        s_default_uwb_tx_due = false;
+
+        if (vota_uwb_ensure_awake())
+        {
+            dwt_restoreconfig(1);
+            dwt_configuretxrf((UWB_CONFIG_T.chan == 5) ? &txconfig_options : &txconfig_options_ch9);
+
+            current_tick = app_timer_cnt_get();
+            uint32_t time_ms = 0;
+
+            if (last_tick != 0)
+            {
+                time_ms = (uint32_t)(((current_tick - last_tick) * 1000.0f) / 32768.0f);
+            }
+
+            last_tick = current_tick;
+
+            send_tx_tag_msg(time_ms);
+
+            if (flag.state.tx)
+            {
+                LED1_TOGGLE();
+            }
+
+            dwt_entersleep(DWT_DW_IDLE);
+            printf_TRILE("==> [DW_IC]: ENTER SLEEP MODE\n");
+        }
+        else
+        {
+            printf_TRILE(">>> [DW_IC]: WAKE_UP FAIL\n");
+            interval_send_tag = TIMER_SEND_TAG(timer_send_tag);
+        }
+    }
+    #endif
 
     // --- Phase 2: High-Priority Event Handling ---
     // Process Emergency SOS signaling if active
@@ -104,9 +149,11 @@ void handle_DefaultState_Timer()
 
         #endif
 
-        // Return to sleep DW3000
-        dwt_entersleep(DWT_DW_IDLE);
-        printf_TRILE("\n==> [DW_IC]: ENTER_SLEEP_MODE\n"); 
+        #if (DEVICE == ONTRAK_SIGNAL_RX)
+            // Return to sleep DW3000
+            dwt_entersleep(DWT_DW_IDLE);
+            printf_TRILE("\n==> [DW_IC]: ENTER_SLEEP_MODE\n");
+        #endif
 
         printf_TRILE("----------------------------------------------\n");
 
@@ -200,48 +247,30 @@ void handle_DefaultState_Timer()
             {
                 #if (DEVICE == VOTA_ECARD)
 
-                    // Wake only for a due, permitted TX; sensor-only ticks leave DW3000 asleep.
-                    if (vota_uwb_ensure_awake())
+                    /* Defer UWB wake + TX + sleep to vota_main_task to prevent SPI races with Tmr Svc. */
+                    s_default_uwb_tx_due = true;
+
+                #else
+
+                    current_tick = app_timer_cnt_get();
+                    uint32_t time_ms = 0;
+
+                    if(last_tick != 0) 
                     {
-                        dwt_restoreconfig(1);
-                        dwt_configuretxrf((UWB_CONFIG_T.chan == 5) ? &txconfig_options : &txconfig_options_ch9);
+                        time_ms = (uint32_t)((current_tick - last_tick) * 1000.0f) / 32768.0f;
                     }
-                    else
+
+                    last_tick = current_tick;
+
+                    send_tx_tag_msg(time_ms); // Send the data packet
+
+                    if(flag.state.tx)
                     {
-                        printf_TRILE(">>> [DW_IC]: WAKE_UP FAIL\n");
-                        // Retry on the next timer tick without losing the due transmission.
-                        interval_send_tag = TIMER_SEND_TAG(timer_send_tag);
-                        return;
+                        LED1_TOGGLE();
+                        LED2_OFF();
                     }
 
                 #endif
-
-                current_tick = app_timer_cnt_get();
-                uint32_t time_ms = 0;
-
-                if(last_tick != 0) 
-                {
-                    time_ms = (uint32_t)((current_tick - last_tick) * 1000.0f) / 32768.0f;
-                }
-
-                last_tick = current_tick;
-
-                send_tx_tag_msg(time_ms); // Send the data packet
-
-                if(flag.state.tx)
-                {
-                    LED1_TOGGLE();
-
-                    #if (DEVICE == ONTRAK_SIGNAL_RX)
-
-                        LED2_OFF();
-
-                    #elif (DEVICE == VOTA_ECARD)
-
-                        // HELLO
-
-                    #endif
-                }
             }
 
             else
@@ -294,7 +323,9 @@ void handle_DefaultState_Timer()
         cnt_sleep_mode  = 0;
     }
 
-    // Return to sleep DW3000
-    dwt_entersleep(DWT_DW_IDLE);
-    printf_TRILE("==> [DW_IC]: ENTER SLEEP MODE\n");
+    #if (DEVICE == ONTRAK_SIGNAL_RX)
+        // Return to sleep DW3000
+        dwt_entersleep(DWT_DW_IDLE);
+        printf_TRILE("==> [DW_IC]: ENTER SLEEP MODE\n");
+    #endif
 }

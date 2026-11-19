@@ -9,6 +9,7 @@ static void vota_wakeup_timer_cb(TimerHandle_t xTimer)
 {
     (void)xTimer;
     handle_State_Timer();
+    vota_main_task_wake();
 }
 
 void wakeup_timer_init(void)
@@ -27,7 +28,18 @@ void wakeup_timer_init(void)
 
 void wakeup_timer_stop(void)
 {
-    if (s_vota_wakeup_timer != NULL)
+    if (s_vota_wakeup_timer == NULL)
+    {
+        return;
+    }
+
+    if (__get_IPSR() != 0U)
+    {
+        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+        xTimerStopFromISR(s_vota_wakeup_timer, &xHigherPriorityTaskWoken);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    }
+    else
     {
         xTimerStop(s_vota_wakeup_timer, 0);
     }
@@ -35,13 +47,25 @@ void wakeup_timer_stop(void)
 
 void wakeup_timer_set(uint16_t TIMER_SET)
 {
-    if (s_vota_wakeup_timer != NULL)
-    {
-        uint32_t period_ms = (TIMER_SET > 0) ? TIMER_SET : 1;
-        xTimerChangePeriod(s_vota_wakeup_timer, pdMS_TO_TICKS(period_ms), 0);
-    }
-    printf_TRILE(">>> [TIMER_SYTEM]: VALUE_SETTING: %d\n", TIMER_SET);
+    uint32_t period_ms = (TIMER_SET > 0) ? TIMER_SET : 1;
     TIMER_INT.REF = TIMER_SET;
+
+    if (s_vota_wakeup_timer == NULL)
+    {
+        return;
+    }
+
+    if (__get_IPSR() != 0U)
+    {
+        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+        xTimerChangePeriodFromISR(s_vota_wakeup_timer, pdMS_TO_TICKS(period_ms), &xHigherPriorityTaskWoken);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    }
+    else
+    {
+        xTimerChangePeriod(s_vota_wakeup_timer, pdMS_TO_TICKS(period_ms), 0);
+        printf_TRILE(">>> [TIMER_SYTEM]: VALUE_SETTING: %d\n", TIMER_SET);
+    }
 }
 
 void wakeup_timeout_handler(void *p_context)

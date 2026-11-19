@@ -32,7 +32,52 @@
 #include "vota/state_machine.h"
 #include "vota/timer_millis.h"
 
+#include "reporter.h"
+
 #define DEAD_BEEF 0xDEADBEEF
+
+static TaskHandle_t s_vota_main_task_handle = NULL;
+
+/* Lightweight no-op reporter to avoid linking Qorvo's 32 KB USB/UART txHandle buffer. */
+static void vota_reporter_init(void) {}
+static error_e vota_reporter_print(char *buff, int len)
+{
+    (void)buff;
+    (void)len;
+    return _NO_ERR;
+}
+
+reporter_t reporter_instance = {
+    .init  = vota_reporter_init,
+    .print = vota_reporter_print,
+};
+
+/* Override Qorvo's unused USB/UART TX ring buffer (32 KB txHandle in usb_uart_tx.c). */
+error_e port_tx_msg(uint8_t *str, int len)
+{
+    (void)str;
+    (void)len;
+    return _NO_ERR;
+}
+
+void vota_main_task_wake(void)
+{
+    if (s_vota_main_task_handle == NULL || xTaskGetSchedulerState() != taskSCHEDULER_RUNNING)
+    {
+        return;
+    }
+
+    if (__get_IPSR() != 0U)
+    {
+        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+        vTaskNotifyGiveFromISR(s_vota_main_task_handle, &xHigherPriorityTaskWoken);
+        portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    }
+    else
+    {
+        xTaskNotifyGive(s_vota_main_task_handle);
+    }
+}
 
 static void get_mac_id_from_chip(uint8_t *p_uwb_id)
 {
@@ -114,10 +159,35 @@ static void vota_main_task(void *pvParameters)
         uart_handle_check();
         SEGGER_RTT_RX();
         handle_State_Loop();
-        uint32_t loop_ms = (REF_STATE == STATE_TWR) ? 1U :
-                           ((flag.state.sos || flag.uart.start) ? 5U :
-                           ((REF_STATE == STATE_FIRA) ? 20U : 50U));
-        vTaskDelay(pdMS_TO_TICKS(loop_ms));
+
+        if (STATE != REF_STATE)
+        {
+            continue;
+        }
+
+        uint32_t wait_ms;
+        if (REF_STATE == STATE_TWR)
+        {
+            wait_ms = 1U;
+        }
+        else if (flag.state.sos || flag.uart.start)
+        {
+            wait_ms = 5U;
+        }
+        else if (flag.ble.ack || REF_STATE == STATE_FIRA)
+        {
+            wait_ms = 20U;
+        }
+        else if (REF_STATE == STATE_AIRPLAN || REF_STATE == STATE_ECO)
+        {
+            wait_ms = 2000U;
+        }
+        else
+        {
+            wait_ms = 500U;
+        }
+
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
     }
 }
 
@@ -147,7 +217,7 @@ int main(void)
     nrf_sdh_freertos_init(NULL, NULL);
     SEGGER_RTT_printf(0, "[VOTA] sdh_freertos ok\r\n");
 
-    BaseType_t ok = xTaskCreate(vota_main_task, "VOTA", 1536, NULL, 1, NULL);
+    BaseType_t ok = xTaskCreate(vota_main_task, "VOTA", 1536, NULL, 1, &s_vota_main_task_handle);
     SEGGER_RTT_printf(0, "[VOTA] xTaskCreate=%d\r\n", (int)ok);
 
     qos_start();
