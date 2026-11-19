@@ -50,13 +50,16 @@ flash_page_min_align = 4096;
 
 MEMORY
 {
-    RAM (rwx)      : ORIGIN = 0x20004000, LENGTH = 0x1C000 /* 0x20000000 to 0x20004000 RAM section is dedicated to SoftDevice */
-    FLASH (rx)     : ORIGIN = 0x00000000, LENGTH = 0x76000 /* 0x76000..0x78000 reserved for VOTA flash_storage */
-    CALIB_SHA (rw) : ORIGIN = 0x0007B000, LENGTH = 4K
-    CALIB (rw)     : ORIGIN = 0x0007C000, LENGTH = 4K
-    /* Memory area from 0x0007D00 to 0x00080000 is reserved for FDS of Nordic.
-     * The size of this area can be adjusted with parameters FDS_VIRTUAL_PAGES
-     * and FDS_VIRTUAL_PAGE_SIZE in sdk_config.h. */
+    RAM (rwx)      : ORIGIN = 0x20004000, LENGTH = 0x1C000 /* 0x20000000..0x20004000 RAM reserved for SoftDevice S140 */
+    FLASH (rx)     : ORIGIN = 0x00000000, LENGTH = 0x74000 /* 0x00000..0x27000 SD S140, 0x27000..0x74000 App (308 KB) */
+    CALIB_SHA (rw) : ORIGIN = 0x00074000, LENGTH = 4K      /* UWB L1 config SHA256 (moved below flash_storage & bootloader) */
+    CALIB (rw)     : ORIGIN = 0x00075000, LENGTH = 4K      /* UWB L1 calibration storage */
+    /* Remaining Flash (512 KB total):
+     *   0x00076000..0x00078000 (8 KB)  : VOTA flash_storage (ID Tag & UWB config, protected by NRF_DFU_APP_DATA_AREA_SIZE=8192)
+     *   0x00078000..0x0007E000 (24 KB) : Nordic Secure BLE Bootloader (pca10100_s140_ble)
+     *   0x0007E000..0x0007F000 (4 KB)  : MBR Params page
+     *   0x0007F000..0x00080000 (4 KB)  : Bootloader Settings page (settings.hex)
+     */
 }
 
 SECTIONS

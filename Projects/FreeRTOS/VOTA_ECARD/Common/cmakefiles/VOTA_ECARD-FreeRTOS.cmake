@@ -173,6 +173,7 @@ add_custom_command(
   POST_BUILD
   COMMAND ${CMAKE_OBJCOPY} -Oihex $<TARGET_FILE:${PROJECT_NAME}.elf> ${PROJECT_NAME}.hex
   COMMAND ${CMAKE_OBJCOPY} -Obinary $<TARGET_FILE:${PROJECT_NAME}.elf> ${PROJECT_NAME}.bin
+  COMMAND ${CMAKE_OBJCOPY} -R .soft_device -R .l1_config_persist_storage_sha256 -R .l1_config_persist_storage -Oihex $<TARGET_FILE:${PROJECT_NAME}.elf> ${PROJECT_NAME}-app_only.hex
 )
 
 set(CONFIG_SOC_PROTECT 0)
