@@ -821,10 +821,15 @@ static char *fira_range_diagnostics_ntf_frame_status_to_string(uint8_t frame_sta
     return result;
 }
 
+__attribute__((weak)) void vota_twr_keepalive(void)
+{
+}
+
 static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *results, void *user_data)
 {
     if (results->n_measurements > 0 && results->measurements[0].status == 0)
     {
+        vota_twr_keepalive();
         bsp_board_led_invert(0);
         bsp_board_led_off(1);
     }

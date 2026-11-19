@@ -622,6 +622,13 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
                                     STATE = STATE_TWR; break;
                                 }
 
+                                else if(REF_STATE == STATE_TWR &&
+                                        (beacon_rx_type == 1 || (beacon_rx_type == 2 && abs(rssi_beacon_rev) < 68)))
+                                {
+                                    time_out_twr = 0;
+                                    break;
+                                }
+
                                 else 
                                 {
                                     beacon_rx_type = 0;

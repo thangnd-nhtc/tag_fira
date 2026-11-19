@@ -14,6 +14,8 @@
 extern void fira_vota_start(void);
 extern void fira_vota_stop(void);
 extern void uwb_config_init(void);
+extern void uwb_config_init_no_sleep(void);
+extern void send_tx_tag_msg(uint32_t time_ms);
 
 static bool s_qplat_active = false;
 static bool s_fira_twr_active = false;
@@ -182,6 +184,37 @@ void vota_fira_twr_exit(void)
 
     /* Restore full raw UL-TDoA configuration (channel, preamble, TXRF, LNA/PA, sleep) */
     uwb_config_init();
+}
+
+/* Session-level TDM: pause FiRa RESPF briefly, transmit one raw UL-TDoA frame, then resume FiRa.
+ * Must be called from vota_main_task (single owner of UWB hardware). */
+void vota_fira_twr_send_ultdoa(uint32_t elapsed_ms)
+{
+    bool resume_fira = s_fira_twr_active;
+
+    if (s_fira_twr_active)
+    {
+        fira_vota_stop();
+        s_fira_twr_active = false;
+    }
+
+    uwb_config_init_no_sleep();
+    send_tx_tag_msg(elapsed_ms);
+
+    if (resume_fira)
+    {
+        if (s_qplat_active)
+        {
+            qplatform_deinit();
+            s_qplat_active = false;
+        }
+        fira_vota_start();
+        s_fira_twr_active = true;
+    }
+    else
+    {
+        dwt_entersleep(DWT_DW_IDLE);
+    }
 }
 
 bool vota_is_fira_twr_active(void)

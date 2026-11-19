@@ -1,6 +1,6 @@
 #include "uwb_config.h"
 
-void uwb_config_init()
+static void uwb_config_init_internal(bool enter_sleep)
 {
     /* Configure SPI rate, DW3000 supports up to 38 MHz */
     port_set_dw_ic_spi_fastrate();
@@ -69,9 +69,24 @@ void uwb_config_init()
     dwt_setinterrupt(DWT_INT_SPIRDY_BIT_MASK, 0, DWT_DISABLE_INT);
 
 #if (DEVICE == VOTA_ECARD)
-    /* Enter DEEPSLEEP immediately so the first timer tick wakes cleanly from AON. */
-    dwt_entersleep(DWT_DW_IDLE);
+    if (enter_sleep)
+    {
+        /* Enter DEEPSLEEP immediately so the first timer tick wakes cleanly from AON. */
+        dwt_entersleep(DWT_DW_IDLE);
+    }
+#else
+    (void)enter_sleep;
 #endif
+}
+
+void uwb_config_init(void)
+{
+    uwb_config_init_internal(true);
+}
+
+void uwb_config_init_no_sleep(void)
+{
+    uwb_config_init_internal(false);
 }
 
 /** OK

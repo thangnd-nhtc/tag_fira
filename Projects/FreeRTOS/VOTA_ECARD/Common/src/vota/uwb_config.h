@@ -58,7 +58,8 @@ extern dwt_txconfig_t txconfig_options;
 #define RESP_MSG_RESP_TX_TS_IDX 14
 #define RESP_MSG_TS_LEN         4
 
-void uwb_config_init();
-void uwb_config_update();
+void uwb_config_init(void);
+void uwb_config_init_no_sleep(void);
+void uwb_config_update(void);
 
 #endif // UWB_CONFIG_H__
