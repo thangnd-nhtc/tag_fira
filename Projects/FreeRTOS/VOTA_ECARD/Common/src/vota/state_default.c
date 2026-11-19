@@ -111,19 +111,13 @@ void handle_DefaultState_Timer()
     #if (DEVICE == ONTRAK_SIGNAL_RX)
 
         // Preserve the receiver's existing periodic wake behavior.
-        //Check if DW3000 is in IDLE state and running from RC oscillator.
-        if (!dwt_checkidlerc())
+        if (vota_uwb_ensure_awake())
         {
-            /* Wake up the DW3000 chip via WAKEUP pin (P0.29) */
-            extern void vota_uwb_wakeup_pin(void);
-            vota_uwb_wakeup_pin();
-            nrf_delay_ms(2); // >= 2ms wait for IC stabilization time
+            dwt_restoreconfig(1);
         }
-
-        if(dwt_checkidlerc()) { dwt_restoreconfig(1);}
         else
         {
-            printf_TRILE(">>> [DW_IC]: WAKE_UP FAIL");
+            printf_TRILE(">>> [DW_IC]: WAKE_UP FAIL\n");
             return;
         }
 
@@ -202,22 +196,14 @@ void handle_DefaultState_Timer()
                 #if (DEVICE == VOTA_ECARD)
 
                     // Wake only for a due, permitted TX; sensor-only ticks leave DW3000 asleep.
-                    if (!dwt_checkidlerc())
-                    {
-                        // Wake up the DW3000 chip via WAKEUP pin (P0.29)
-                        extern void vota_uwb_wakeup_pin(void);
-                        vota_uwb_wakeup_pin();
-                        nrf_delay_ms(2); // >= 2ms wait for IC stabilization time
-                    }
-
-                    if(dwt_checkidlerc())
+                    if (vota_uwb_ensure_awake())
                     {
                         dwt_restoreconfig(1);
                         dwt_configuretxrf((UWB_CONFIG_T.chan == 5) ? &txconfig_options : &txconfig_options_ch9);
                     }
                     else
                     {
-                        printf_TRILE(">>> [DW_IC]: WAKE_UP FAIL");
+                        printf_TRILE(">>> [DW_IC]: WAKE_UP FAIL\n");
                         // Retry on the next timer tick without losing the due transmission.
                         interval_send_tag = TIMER_SEND_TAG(timer_send_tag);
                         return;

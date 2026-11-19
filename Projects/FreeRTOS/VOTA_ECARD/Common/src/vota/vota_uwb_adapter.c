@@ -98,6 +98,54 @@ void vota_uwb_wakeup_pin(void)
     nrf_gpio_pin_clear(NRF_GPIO_PIN_MAP(0, 29));
 }
 
+static bool vota_is_valid_dw_devid(uint32_t id)
+{
+    return (id == DWT_QM33110_DEV_ID || id == DWT_QM33120_PDOA_DEV_ID ||
+            id == DWT_DW3000_DEV_ID  || id == DWT_DW3000_PDOA_DEV_ID);
+}
+
+/* Wake QM33110/DW3000 from DEEPSLEEP and verify it is responsive.
+ * Handles two QM33110 (dw3720) specifics:
+ * 1) dwt_configure() ADC calibration clears SYS_STATUS.RCINIT while chip stays awake;
+ *    checking dwt_readdevid() avoids false WAKE_UP FAIL when already awake.
+ * 2) QM33110 wakeup latency is ~3.4 ms (longer than DW3000's 2 ms). */
+bool vota_uwb_ensure_awake(void)
+{
+    if (dwt_checkidlerc() || vota_is_valid_dw_devid(dwt_readdevid()))
+    {
+        return true;
+    }
+
+    /* Primary wake: hardware WAKEUP pin (P0.29) */
+    vota_uwb_wakeup_pin();
+    nrf_delay_ms(4);
+    for (int i = 0; i < 6; i++)
+    {
+        if (dwt_checkidlerc() || vota_is_valid_dw_devid(dwt_readdevid()))
+        {
+            return true;
+        }
+        nrf_delay_ms(1);
+    }
+
+    /* Fallback wake: SPI CSN (P0.20) low pulse >= 400 us (DWT_WAKE_CSN) */
+    nrf_gpio_cfg_output(NRF_GPIO_PIN_MAP(0, 20));
+    nrf_gpio_pin_clear(NRF_GPIO_PIN_MAP(0, 20));
+    nrf_delay_us(500);
+    nrf_gpio_pin_set(NRF_GPIO_PIN_MAP(0, 20));
+    nrf_delay_ms(4);
+    for (int i = 0; i < 6; i++)
+    {
+        if (dwt_checkidlerc() || vota_is_valid_dw_devid(dwt_readdevid()))
+        {
+            return true;
+        }
+        nrf_delay_ms(1);
+    }
+
+    return false;
+}
+
 void vota_uwb_raw_init(void)
 {
     if (!s_qplat_active)
@@ -134,7 +182,6 @@ void vota_fira_twr_exit(void)
 
     /* Restore full raw UL-TDoA configuration (channel, preamble, TXRF, LNA/PA, sleep) */
     uwb_config_init();
-    dwt_entersleep(DWT_DW_IDLE);
 }
 
 bool vota_is_fira_twr_active(void)

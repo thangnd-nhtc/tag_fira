@@ -67,6 +67,11 @@ void uwb_config_init()
     // DWT_SLP_EN:   Enable immediate sleep 
 
     dwt_setinterrupt(DWT_INT_SPIRDY_BIT_MASK, 0, DWT_DISABLE_INT);
+
+#if (DEVICE == VOTA_ECARD)
+    /* Enter DEEPSLEEP immediately so the first timer tick wakes cleanly from AON. */
+    dwt_entersleep(DWT_DW_IDLE);
+#endif
 }
 
 /** OK
@@ -80,16 +85,8 @@ void uwb_config_update()
     // Check if a configuration update has been requested
     if(flag.uwb.config_update)
     {
-        // Prepare IC for configuration: Ensure it is awake and in IDLE state
-        if (!dwt_checkidlerc()) 
-        {
-            extern void vota_uwb_wakeup_pin(void);
-            vota_uwb_wakeup_pin(); // Wake up IC from sleep/deep sleep
-            nrf_delay_ms(2); // Wait for crystal/RC oscillator to stabilize
-        }
- 
-        // Proceed with configuration only if IC is in IDLE mode
-        if (dwt_checkidlerc())
+        // Prepare IC for configuration: Ensure it is awake and responsive
+        if (vota_uwb_ensure_awake())
         {
             // Map the human-readable config to the IC's register hex values
             dwt_map_config(&UWB_CONFIG_T, &UWB_CONFIG_HEX_T, HEX_TO_CONFIG);
