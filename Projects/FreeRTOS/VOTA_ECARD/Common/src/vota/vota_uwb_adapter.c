@@ -10,8 +10,9 @@
 #include "shim/port.h"
 #include "shim/deca_probe_interface.h"
 #include "fira_app_config.h"
+#include "SEGGER_RTT.h"
 
-extern void fira_vota_start(void);
+extern bool fira_vota_start(void);
 extern void fira_vota_stop(void);
 extern void uwb_config_init(void);
 extern void uwb_config_init_no_sleep(void);
@@ -170,8 +171,7 @@ void vota_fira_twr_enter(void)
         s_qplat_active = false;
     }
 
-    fira_vota_start();
-    s_fira_twr_active = true;
+    s_fira_twr_active = fira_vota_start();
 }
 
 void vota_fira_twr_exit(void)
@@ -181,6 +181,7 @@ void vota_fira_twr_exit(void)
 
     fira_vota_stop();
     s_fira_twr_active = false;
+    vTaskDelay(pdMS_TO_TICKS(2));
 
     /* Restore full raw UL-TDoA configuration (channel, preamble, TXRF, LNA/PA, sleep) */
     uwb_config_init();
@@ -190,12 +191,14 @@ void vota_fira_twr_exit(void)
  * Must be called from vota_main_task (single owner of UWB hardware). */
 void vota_fira_twr_send_ultdoa(uint32_t elapsed_ms)
 {
+    static uint32_t s_tdm_cnt = 0;
     bool resume_fira = s_fira_twr_active;
 
     if (s_fira_twr_active)
     {
         fira_vota_stop();
         s_fira_twr_active = false;
+        vTaskDelay(pdMS_TO_TICKS(2));
     }
 
     uwb_config_init_no_sleep();
@@ -208,8 +211,13 @@ void vota_fira_twr_send_ultdoa(uint32_t elapsed_ms)
             qplatform_deinit();
             s_qplat_active = false;
         }
-        fira_vota_start();
-        s_fira_twr_active = true;
+        s_fira_twr_active = fira_vota_start();
+        s_tdm_cnt++;
+        SEGGER_RTT_printf(0, "[TWR_TDM] #%lu heap=%u min=%u ok=%d\r\n",
+                          (unsigned long)s_tdm_cnt,
+                          (unsigned)xPortGetFreeHeapSize(),
+                          (unsigned)xPortGetMinimumEverFreeHeapSize(),
+                          s_fira_twr_active ? 1 : 0);
     }
     else
     {

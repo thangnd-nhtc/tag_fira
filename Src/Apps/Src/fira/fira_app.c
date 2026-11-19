@@ -417,7 +417,7 @@ static error_e fira_app_process_init(bool controller, void const *arg)
 #if CONFIG_LOG
         SEGGER_RTT_printf(0, "[FIRA] uwb_mcps init failed r=%d\r\n", r);
 #endif
-        return _ERR;
+        goto err_free_str;
     }
 
     /* Set local short address. */
@@ -430,7 +430,7 @@ static error_e fira_app_process_init(bool controller, void const *arg)
 #if CONFIG_LOG
         SEGGER_RTT_printf(0, "[FIRA] fira_helper_open failed r=%d\r\n", r);
 #endif
-        return _ERR;
+        goto err_mcps;
     }
 
     /* Set fira scheduler. */
@@ -441,7 +441,7 @@ static error_e fira_app_process_init(bool controller, void const *arg)
 #if CONFIG_LOG
         SEGGER_RTT_printf(0, "[FIRA] fira_helper_set_scheduler failed r=%d\r\n", r);
 #endif
-        return _ERR;
+        goto err_close;
     }
 
     r = fira_prepare_measurement_sequence(uwbmac_ctx, &fira_param->session, true);
@@ -451,7 +451,7 @@ static error_e fira_app_process_init(bool controller, void const *arg)
 #if CONFIG_LOG
         SEGGER_RTT_printf(0, "[FIRA] fira_prepare_measurement_sequence failed r=%d\r\n", r);
 #endif
-        return _ERR;
+        goto err_close;
     }
 
     /* Init session. */
@@ -462,7 +462,7 @@ static error_e fira_app_process_init(bool controller, void const *arg)
 #if CONFIG_LOG
         SEGGER_RTT_printf(0, "[FIRA] fira_helper_init_session failed r=%d\r\n", r);
 #endif
-        return _ERR;
+        goto err_close;
     }
     session_handle = rsp.session_handle;
 
@@ -474,7 +474,7 @@ static error_e fira_app_process_init(bool controller, void const *arg)
 #if CONFIG_LOG
         SEGGER_RTT_printf(0, "[FIRA] fira_set_session_parameters failed r=%d\r\n", r);
 #endif
-        return _ERR;
+        goto err_deinit_session;
     }
 
     if (controller)
@@ -489,11 +489,30 @@ static error_e fira_app_process_init(bool controller, void const *arg)
 #if CONFIG_LOG
                 SEGGER_RTT_printf(0, "[FIRA] fira_helper_add_controlee failed r=%d\r\n", r);
 #endif
-                return _ERR;
+                goto err_deinit_session;
             }
         }
     }
     return _NO_ERR;
+
+err_deinit_session:
+    fira_helper_deinit_session(&fira_ctx, session_handle);
+err_close:
+    fira_helper_close(&fira_ctx);
+err_mcps:
+    if (uwbmac_ctx)
+    {
+        uwbmac_exit(uwbmac_ctx);
+        uwbmac_ctx = NULL;
+    }
+    fira_uwb_mcps_deinit(NULL);
+err_free_str:
+    if (output_result.str)
+    {
+        qfree(output_result.str);
+        output_result.str = NULL;
+    }
+    return _ERR;
 }
 
 static void fira_app_process_start(void)
@@ -527,38 +546,50 @@ static void fira_app_process_start(void)
 static error_e fira_app_process_terminate(void)
 {
     int r;
+    error_e ret = _NO_ERR;
 
-    if (started)
+    if (started || uwbmac_ctx != NULL)
     {
         started = false; /* do not allow re-entrance. */
 
-        /* Stop the MAC. */
-        uwbmac_stop(uwbmac_ctx);
-
-        /* Stop session. */
-        r = fira_helper_stop_session(&fira_ctx, session_handle);
-        if (r != QERR_SUCCESS)
+        if (uwbmac_ctx != NULL)
         {
-            reporter_instance.print("fira_helper_stop_session failed", strlen("fira_helper_stop_session failed"));
-            return r;
+            /* Stop the MAC. */
+            uwbmac_stop(uwbmac_ctx);
+
+            /* Stop session (always continue teardown even on non-zero return). */
+            r = fira_helper_stop_session(&fira_ctx, session_handle);
+            if (r != QERR_SUCCESS)
+            {
+                reporter_instance.print("fira_helper_stop_session failed", strlen("fira_helper_stop_session failed"));
+                ret = _ERR;
+            }
+
+            /* Uninit session. */
+            r = fira_helper_deinit_session(&fira_ctx, session_handle);
+            if (r != QERR_SUCCESS)
+            {
+                reporter_instance.print("fira_helper_deinit_session failed", strlen("fira_helper_deinit_session failed"));
+                ret = _ERR;
+            }
+
+            fira_helper_close(&fira_ctx);
+
+            /* Exit UWBMAC BEFORE tearing down LLHW / L1 config / qplatform. */
+            uwbmac_exit(uwbmac_ctx);
+            uwbmac_ctx = NULL;
+
+            /* Unregister driver. */
+            fira_uwb_mcps_deinit(NULL);
         }
 
-        /* Uninit session. */
-        r = fira_helper_deinit_session(&fira_ctx, session_handle);
-        if (r != QERR_SUCCESS)
+        if (output_result.str != NULL)
         {
-            reporter_instance.print("fira_helper_deinit_session failed", strlen("fira_helper_deinit_session failed"));
-            return r;
+            qfree(output_result.str);
+            output_result.str = NULL;
         }
-
-        fira_helper_close(&fira_ctx);
-
-        /* Unregister driver. */
-        fira_uwb_mcps_deinit(uwbmac_ctx);
-
-        qfree(output_result.str);
     }
-    return _NO_ERR;
+    return ret;
 }
 
 static void fira_helper_ntfs_cb(enum fira_helper_cb_type cb_type, const void *content, void *user_data)
@@ -1004,7 +1035,11 @@ static void fira_app(bool controller, void *arg)
 void fira_terminate(void)
 {
     fira_app_process_terminate();
-    uwbmac_exit(uwbmac_ctx);
+    if (uwbmac_ctx != NULL)
+    {
+        uwbmac_exit(uwbmac_ctx);
+        uwbmac_ctx = NULL;
+    }
 }
 
 void fira_helper_controller(const void *arg)
@@ -1032,14 +1067,20 @@ void fira_helper_controlee(const void *arg)
     fira_app(false, (void *)get_fira_config());
 }
 
-void fira_vota_start(void)
+bool fira_vota_start(void)
 {
     fira_set_default_params(false);
     get_fira_config()->app_type = FIRA_APP_RESPF;
     if (fira_app_process_init(false, (void *)get_fira_config()) == _NO_ERR)
     {
         fira_app_process_start();
+        if (started)
+        {
+            return true;
+        }
+        fira_terminate();
     }
+    return false;
 }
 
 void fira_vota_stop(void)

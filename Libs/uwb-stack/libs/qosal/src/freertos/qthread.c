@@ -117,10 +117,14 @@ enum qerr qthread_join(struct qthread *thread)
 
 enum qerr qthread_delete(struct qthread *thread)
 {
-	TaskHandle_t handler = thread->handler;
+	TaskHandle_t handler;
 
-	qfree(thread);
+	if (!thread)
+		return QERR_EINVAL;
+
+	handler = thread->handler;
 	vTaskDelete(handler);
+	qfree(thread);
 
 	return QERR_SUCCESS;
 }

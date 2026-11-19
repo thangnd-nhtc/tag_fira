@@ -175,6 +175,9 @@ enum qerr qplatform_uwb_interrupt_disable(void)
 
 void qplatform_uwb_spi_set_fast_rate_freq(void)
 {
+	if (!qm33_uwb_spi)
+		return;
+
 	qm33_qspi_config.freq_hz = CONFIG_SPI_UWB_FAST_RATE_FREQ;
 	qspi_configure(qm33_uwb_spi, &qm33_qspi_config);
 
@@ -185,6 +188,9 @@ void qplatform_uwb_spi_set_fast_rate_freq(void)
 
 void qplatform_uwb_spi_set_slow_rate_freq(void)
 {
+	if (!qm33_uwb_spi)
+		return;
+
 	qm33_qspi_config.freq_hz = CONFIG_SPI_UWB_SLOW_RATE_FREQ;
 	qspi_configure(qm33_uwb_spi, &qm33_qspi_config);
 }
@@ -205,6 +211,8 @@ static enum qerr qplatform_uwb_spi_init(struct dwt_spi_s *spi)
 	r = qspi_configure(qm33_uwb_spi, &qm33_qspi_config);
 	if (r) {
 		QLOGE("Failed to configure QM33 qspi");
+		qspi_close(qm33_uwb_spi);
+		qm33_uwb_spi = NULL;
 		return r;
 	}
 
@@ -221,6 +229,8 @@ static enum qerr qplatform_uwb_spi_init(struct dwt_spi_s *spi)
 	r = qgpio_pin_irq_set_callback(&qm33_irq, qplatform_uwb_spi_irq_handler, NULL);
 	if (r) {
 		QLOGE("Failed to set QM33 SPI IRQ callback");
+		qspi_close(qm33_uwb_spi);
+		qm33_uwb_spi = NULL;
 		return r;
 	}
 
@@ -230,7 +240,12 @@ static enum qerr qplatform_uwb_spi_init(struct dwt_spi_s *spi)
 
 static enum qerr qplatform_uwb_spi_deinit(void)
 {
-	return qspi_close(qm33_uwb_spi);
+	enum qerr r = QERR_SUCCESS;
+	if (qm33_uwb_spi) {
+		r = qspi_close(qm33_uwb_spi);
+		qm33_uwb_spi = NULL;
+	}
+	return r;
 }
 
 static void qplatform_uwb_wakeup(void)
@@ -272,6 +287,8 @@ enum qerr qplatform_init(void)
 			  (int)dwt_probe_interf.dw_driver_num, r);
 	if (r == 0) {
 		SEGGER_RTT_printf(0, "[QPLAT] devid=0x%08X\r\n", (unsigned)dwt_readdevid());
+	} else {
+		qplatform_uwb_spi_deinit();
 	}
 	return r;
 }

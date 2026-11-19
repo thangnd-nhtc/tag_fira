@@ -14,16 +14,32 @@ static void uwb_config_init_internal(bool enter_sleep)
     extern void vota_uwb_raw_init(void);
     vota_uwb_raw_init();
 
-     /* Need to make sure DW IC is in IDLE_RC before proceeding */
-    while (!dwt_checkidlerc()) 
+    /* Need to make sure DW IC is in IDLE_RC before proceeding (bounded to prevent WDT hang). */
+    bool dw_ready = false;
+    for (int retry = 0; retry < 6; retry++)
     {
-        printf_TRILE(">>> [DW_IC] WAKEUP ERROR <<<\n");
-
-        // Wake up the DW3000 chip
-        extern void vota_uwb_wakeup_pin(void);
-        vota_uwb_wakeup_pin();
-        nrf_delay_ms(500);     // >= 2ms wait for IC stabilization time
-    };
+        if (dwt_checkidlerc() || vota_uwb_ensure_awake())
+        {
+            dw_ready = true;
+            break;
+        }
+        printf_TRILE(">>> [DW_IC] WAKEUP ERROR (%d) <<<\n", retry + 1);
+        if (retry == 2)
+        {
+            reset_DWIC();
+        }
+        else
+        {
+            extern void vota_uwb_wakeup_pin(void);
+            vota_uwb_wakeup_pin();
+        }
+        nrf_delay_ms(5);
+    }
+    if (!dw_ready)
+    {
+        printf_TRILE(">>> [DW_IC] WAKEUP ABORT <<<\n");
+        return;
+    }
 
     printf_TRILE(">>> [DW_IC] WAKEUP SUCCESSFUL <<<\n");
 

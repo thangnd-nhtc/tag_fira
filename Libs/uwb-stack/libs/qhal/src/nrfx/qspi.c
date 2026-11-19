@@ -525,8 +525,18 @@ enum qerr qspi_transceive(struct qspi *spi, const struct qspi_transfer *xfer)
 		result = nrfx_spi_xfer(&spi->type.spi, &xfer_desc, 0);
 #endif /* NRFX_SPIM_ENABLED */
 
+		if (result != NRFX_SUCCESS) {
+#if NRFX_SPIM_ENABLED
+			nrf_spim_disable(spi->type.spim.p_reg);
+#else
+			nrf_spi_disable(spi->type.spi.p_reg);
+#endif
+			return QERR_EIO;
+		}
+
 		if (!spi->handler) {
-			while (spi->txf_is_finished == false)
+			uint32_t timeout = 500000;
+			while ((spi->txf_is_finished == false) && (timeout-- > 0))
 				;
 
 #if NRFX_SPIM_ENABLED
@@ -540,6 +550,8 @@ enum qerr qspi_transceive(struct qspi *spi, const struct qspi_transfer *xfer)
 
 			nrf_spi_disable(spi->type.spi.p_reg);
 #endif
+			if (!spi->txf_is_finished)
+				return QERR_ETIME;
 		}
 	}
 #if NRFX_SPIS_ENABLED
