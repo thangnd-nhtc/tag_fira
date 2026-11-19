@@ -37,6 +37,7 @@
 void handle_State_Loop();
 void handle_State_Timer();
 void handle_TwrState_Timer();
+void handle_FiraState_Timer(void);
 
 //***********************************
 
@@ -46,6 +47,7 @@ void handle_DefaultState_Timer();
 //***********************************
 
 extern volatile uint16_t time_out_twr;
+extern volatile uint16_t time_out_fira;
 
 #define DELAY_STOP_UWB_MS 5000
 
@@ -65,6 +67,7 @@ extern uint16_t time_out_stop_uwb;
 #endif
 
 void handle_TwrState();
+void handle_FiraState(void);
 
 //***********************************
 

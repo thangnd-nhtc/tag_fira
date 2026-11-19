@@ -77,13 +77,16 @@ nrfjprog -s 69653402 --program "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\I
 nrfjprog -s 69653402 --program "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\DWM3001CDK-VOTA_ECARD-FreeRTOS.hex" --sectorerase --verify --reset
 
 ========================================================================
-5. TEST KÍCH STATE_TWR (FiRa 2.0 3D AoA)
+5. TEST KÍCH STATE_FIRA (FiRa 2.0 3D AoA) & STATE_TWR (SS-TWR CŨ)
 ========================================================================
 
 --- 5.1. Mở 3D AoA Viewer với Base C (COM408) ---
 d:\QM35\qm35-sdk\Samples\Python\UWB-Qorvo-Tools\.venv\Scripts\python.exe "C:\Users\Admin\.gemini\antigravity-ide\brain\d1321677-3a9c-4ec8-8911-046d880e9406\scratch\aoa_3d_viewer.py" --base-port COM408 --standalone-tag
 
---- 5.2. Phát BLE iBeacon (BCN_STATE_TWR) từ PC trong 60 giây ---
+--- 5.2. Phát BLE iBeacon BCN_STATE_FIRA (0x20 0x09) từ PC trong 60 giây (FiRa 2.0 + UL-TDoA TDM) ---
+d:\QM35\qm35-sdk\Samples\Python\UWB-Qorvo-Tools\.venv\Scripts\python.exe "C:\Users\Admin\.gemini\antigravity-ide\brain\d1321677-3a9c-4ec8-8911-046d880e9406\scratch\send_ibeacon_fira.py" -t 60
+
+--- 5.3. Phát BLE iBeacon BCN_STATE_TWR (0x20 0x05) từ PC trong 60 giây (SS-TWR cũ WAVE/VEWA) ---
 d:\QM35\qm35-sdk\Samples\Python\UWB-Qorvo-Tools\.venv\Scripts\python.exe "C:\Users\Admin\.gemini\antigravity-ide\brain\d1321677-3a9c-4ec8-8911-046d880e9406\scratch\send_ibeacon_twr.py" -t 60
 
 ========================================================================

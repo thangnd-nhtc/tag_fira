@@ -141,6 +141,7 @@ typedef enum
     BCN_STATE_RESET,           
     BCN_STATE_AIRPLAN,
     BCN_STATE_ECO,
+    BCN_STATE_FIRA,
            
     BCN_STATE_COUNT           
 } bcn_state_t;

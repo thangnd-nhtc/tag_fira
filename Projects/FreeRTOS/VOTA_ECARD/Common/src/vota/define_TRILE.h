@@ -34,12 +34,12 @@
 
 #endif
 
-/* Test mode: 1 = always stay in STATE_TWR (FiRa 2.0 RESPF) for 3D AoA testing; 0 = normal UL-TDoA + BLE mode */
-#define VOTA_TEST_ALWAYS_TWR    0
+/* Test mode: 1 = always stay in STATE_FIRA (FiRa 2.0 RESPF) for 3D AoA testing; 0 = normal UL-TDoA + BLE mode */
+#define VOTA_TEST_ALWAYS_FIRA    0
 
-/* Interleave UL-TDoA TX while running FiRa 2.0 RESPF in STATE_TWR (1 = enable, 0 = FiRa only) */
-#define TWR_UL_TDOA_ENABLE      1
-#define TWR_UL_TDOA_INTERVAL_MS 2000
-#define TWR_TIMEOUT_MS          10000
+/* Interleave UL-TDoA TX while running FiRa 2.0 RESPF in STATE_FIRA (1 = enable, 0 = FiRa only) */
+#define FIRA_UL_TDOA_ENABLE      1
+#define FIRA_UL_TDOA_INTERVAL_MS 2000
+#define FIRA_TIMEOUT_MS          10000
 
 #endif // DEFINE_TRILE_H__

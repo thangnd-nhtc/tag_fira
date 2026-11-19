@@ -123,6 +123,7 @@ const char * state_beacon_name[BCN_STATE_COUNT] =
     [BCN_STATE_RESET]    = "STATE_RESET",
     [BCN_STATE_AIRPLAN]  = "STATE_AIRPLAN",
     [BCN_STATE_ECO]      = "STATE_ECO",
+    [BCN_STATE_FIRA]     = "STATE_FIRA",
 };
 
 

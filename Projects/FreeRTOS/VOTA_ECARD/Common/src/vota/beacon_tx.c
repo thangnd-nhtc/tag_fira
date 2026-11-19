@@ -269,6 +269,7 @@ static cmd_map_state_t REQ_STATE_TABLE[BCN_STATE_COUNT] =
     {BEACON_CMD_STATE, BCN_STATE_RESET   , 0xFF},       
     {BEACON_CMD_STATE, BCN_STATE_AIRPLAN , 0xFF}, 
     {BEACON_CMD_STATE, BCN_STATE_ECO     , 0xFF}, 
+    {BEACON_CMD_STATE, BCN_STATE_FIRA    , 0xFF}, 
 };
 
 /** 
@@ -296,7 +297,7 @@ static void beacon_tx_frame_state(uint8_t index)
         #endif
     }
 
-    if (STATE >= 8) return;
+    if (STATE >= BCN_STATE_COUNT) return;
     const cmd_map_state_t *cmd = &REQ_STATE_TABLE[STATE];
 
     beacon_frame_send.major.cmd_id  = cmd->high_byte;

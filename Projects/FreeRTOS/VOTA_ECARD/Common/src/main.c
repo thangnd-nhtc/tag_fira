@@ -103,9 +103,9 @@ static void vota_main_task(void *pvParameters)
     nrf_gpio_cfg_input(EN_UART, NRF_GPIO_PIN_PULLUP);
 
     wdt_init();
-#if VOTA_TEST_ALWAYS_TWR
-    STATE = STATE_TWR;
-    SEGGER_RTT_printf(0, "[VOTA] TEST MODE: ALWAYS STATE_TWR (FiRa RESPF)\r\n");
+#if VOTA_TEST_ALWAYS_FIRA
+    STATE = STATE_FIRA;
+    SEGGER_RTT_printf(0, "[VOTA] TEST MODE: ALWAYS STATE_FIRA (FiRa 2.0 RESPF)\r\n");
 #endif
     SEGGER_RTT_printf(0, "[VOTA] entering main loop\r\n");
 
@@ -114,7 +114,9 @@ static void vota_main_task(void *pvParameters)
         uart_handle_check();
         SEGGER_RTT_RX();
         handle_State_Loop();
-        uint32_t loop_ms = (flag.state.sos || flag.uart.start) ? 5U : ((REF_STATE == STATE_TWR) ? 20U : 50U);
+        uint32_t loop_ms = (REF_STATE == STATE_TWR) ? 1U :
+                           ((flag.state.sos || flag.uart.start) ? 5U :
+                           ((REF_STATE == STATE_FIRA) ? 20U : 50U));
         vTaskDelay(pdMS_TO_TICKS(loop_ms));
     }
 }

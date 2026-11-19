@@ -134,6 +134,7 @@ static void update_State_Loop()
 
         flag.state.tx       = false;
         flag.state.twr      = false;
+        flag.state.fira     = false;
         flag.state.sos      = false;
         flag.state.off_uwb  = false; 
         flag.state.identify = false;
@@ -158,8 +159,15 @@ static void update_State_Loop()
             LED1_OFF();
         }
 
-        // Exit sequence for TWR: Stop FiRa 2.0 session and restore raw UL-TDoA mode
+        // Exit sequence for legacy TWR: Stop RX and put DW IC back to sleep
         else if(STATE != STATE_TWR && REF_STATE == STATE_TWR)
+        {
+            dwt_forcetrxoff();
+            dwt_entersleep(DWT_DW_IDLE);
+        }
+
+        // Exit sequence for FiRa 2.0 3D AoA: Stop FiRa session and restore raw UL-TDoA mode
+        else if(STATE != STATE_FIRA && REF_STATE == STATE_FIRA)
         {
             extern void vota_fira_twr_exit(void);
             vota_fira_twr_exit();
@@ -313,6 +321,14 @@ static void update_State_Loop()
                     break; 
                 }
 
+                case STATE_FIRA:
+                {
+                    flag.state.fira = true;
+                    time_out_fira = 0;
+
+                    break;
+                }
+
             #endif
 
             default: { break; }  
@@ -422,7 +438,12 @@ void handle_State_Loop()
             }
 
         #elif (DEVICE == VOTA_ECARD)
-          // HELLO
+
+            else if(REF_STATE == STATE_FIRA)
+            {
+                handle_FiraState();
+            }
+
         #endif
 
 
@@ -514,6 +535,10 @@ void handle_State_Timer()
             }
 
         #elif (DEVICE == VOTA_ECARD)
+            else if(REF_STATE == STATE_FIRA)
+            {
+                handle_FiraState_Timer();
+            }
             else 
             {
                 handle_DefaultState_Timer();

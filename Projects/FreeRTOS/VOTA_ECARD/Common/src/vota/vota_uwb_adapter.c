@@ -258,3 +258,25 @@ void waitforsysstatus(uint32_t *lo_result, uint32_t *hi_result, uint32_t lo_mask
         *hi_result = hi_result_tmp;
     }
 }
+
+uint64_t get_rx_timestamp_u64(void)
+{
+    uint8_t ts_tab[5];
+    uint64_t ts = 0;
+
+    dwt_readrxtimestamp_ipatov(ts_tab);
+    for (int8_t i = 4; i >= 0; i--)
+    {
+        ts <<= 8;
+        ts |= ts_tab[i];
+    }
+    return ts;
+}
+
+void resp_msg_set_ts(uint8_t *ts_field, const uint64_t ts)
+{
+    for (uint8_t i = 0; i < 4; i++)
+    {
+        ts_field[i] = (uint8_t)(ts >> (i * 8));
+    }
+}

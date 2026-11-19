@@ -614,21 +614,12 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
 
                                 if(abs(rssi_beacon_rev) < 68 && REF_STATE == STATE_DEFAULT && beacon_rx_type == 2)
                                 { 
-                                    STATE = STATE_TWR; time_out_twr = 0; beacon_rx_type = 1; flag.base_satelite = true; break; 
+                                    STATE = STATE_TWR; beacon_rx_type = 1; flag.base_satelite = true; break; 
                                 }
 
                                 else if(beacon_rx_type == 1  && REF_STATE == STATE_DEFAULT)
                                 {
-                                    STATE = STATE_TWR; time_out_twr = 0; break;
-                                }
-
-                                else if((REF_STATE == STATE_TWR || STATE == STATE_TWR) &&
-                                        (beacon_rx_type == 1 || (beacon_rx_type == 2 && abs(rssi_beacon_rev) < 78)))
-                                {
-                                    time_out_twr = 0;
-                                    /* Already in TWR: refresh 10s lease silently without 1s BLE ACK stall. */
-                                    beacon_rx_type = 0;
-                                    break;
+                                    STATE = STATE_TWR; break;
                                 }
 
                                 else 
@@ -639,6 +630,39 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
                             #endif
 
                             break; 
+                        }
+
+                        case BCN_STATE_FIRA:
+                        {
+                            #if (DEVICE == VOTA_ECARD)
+
+                                if(abs(rssi_beacon_rev) < 68 && REF_STATE == STATE_DEFAULT && beacon_rx_type == 2)
+                                {
+                                    STATE = STATE_FIRA; time_out_fira = 0; beacon_rx_type = 1; flag.base_satelite = true; break;
+                                }
+
+                                else if(beacon_rx_type == 1 && REF_STATE == STATE_DEFAULT)
+                                {
+                                    STATE = STATE_FIRA; time_out_fira = 0; break;
+                                }
+
+                                else if((REF_STATE == STATE_FIRA || STATE == STATE_FIRA) &&
+                                        (beacon_rx_type == 1 || (beacon_rx_type == 2 && abs(rssi_beacon_rev) < 78)))
+                                {
+                                    time_out_fira = 0;
+                                    /* Already in FiRa: refresh 10s lease silently without 1s BLE ACK stall. */
+                                    beacon_rx_type = 0;
+                                    break;
+                                }
+
+                                else
+                                {
+                                    beacon_rx_type = 0;
+                                }
+
+                            #endif
+
+                            break;
                         }
 
                         case BCN_STATE_RESET:    { STATE = STATE_RESET;    break; }
@@ -659,6 +683,7 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
                     {
                         break; 
                     }
+                    case BCN_STATE_FIRA:     { break; }
                     case BCN_STATE_AIRPLAN:  { break; }
             
                     case BCN_STATE_RESET:    { STATE = STATE_RESET;    break; }

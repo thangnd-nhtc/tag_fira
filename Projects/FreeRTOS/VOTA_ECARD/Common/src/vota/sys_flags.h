@@ -20,6 +20,7 @@ typedef enum {
     STATE_RESET,
     STATE_AIRPLAN,
     STATE_ECO,
+    STATE_FIRA,
 
     #if (DEVICE == ONTRAK_SIGNAL_RX)
 
@@ -80,6 +81,7 @@ typedef struct
         bool identify;
         bool tx;
         bool twr;
+        bool fira;
         bool airplan;
 
     } state;
