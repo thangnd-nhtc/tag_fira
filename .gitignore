@@ -1,0 +1,29 @@
+# Build outputs
+BuildOutput/
+build/
+out/
+
+# Compiled artifacts
+*.o
+*.obj
+*.d
+*.elf
+*.map
+*.bin
+*.lst
+*.su
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+*.emSession
+*.jlink
+*.log
+
+# Unused Nordic SDK examples (369 MB, not used by build)
+SDK_BSP/Nordic/SDK_17_1_0/examples/

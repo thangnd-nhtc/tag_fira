@@ -1,0 +1,4 @@
+#ifndef VOTA_SHIM_EXAMPLE_SELECTION_H__
+#define VOTA_SHIM_EXAMPLE_SELECTION_H__
+
+#endif

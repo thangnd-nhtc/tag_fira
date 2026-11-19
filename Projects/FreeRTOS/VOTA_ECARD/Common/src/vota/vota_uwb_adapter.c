@@ -1,0 +1,169 @@
+#include <stdint.h>
+#include <stdbool.h>
+#include "FreeRTOS.h"
+#include "task.h"
+#include "nrf_delay.h"
+#include "nrf_gpio.h"
+#include "deca_device_api.h"
+#include "deca_interface.h"
+#include "qplatform.h"
+#include "shim/port.h"
+#include "shim/deca_probe_interface.h"
+#include "fira_app_config.h"
+
+extern void fira_vota_start(void);
+extern void fira_vota_stop(void);
+extern void uwb_config_init(void);
+
+static bool s_qplat_active = false;
+static bool s_fira_twr_active = false;
+
+const struct dwt_probe_s dw3000_probe_interf = {0};
+
+dwt_txconfig_t txconfig_options = {
+    0x34,       /* PG delay. */
+    0xf2f2f0f2, /* TX power. */
+    0x0         /* PG count */
+};
+
+dwt_txconfig_t txconfig_options_ch9 = {
+    0x27,       /* PG delay. */
+    0xFFFFFFFF, /* TX power. */
+    0x0         /* PG count */
+};
+
+static fira_param_t s_vota_fira_param;
+
+fira_param_t *get_fira_config(void)
+{
+    return &s_vota_fira_param;
+}
+
+const char *CMD_FN_RET_OK = "ok";
+const char *CMD_FN_RET_KO = "ko";
+uint8_t cmdBuf[4];
+void *helpers_uci_node = NULL;
+
+void command_parser(void *a, void *b)
+{
+    (void)a;
+    (void)b;
+}
+
+uint32_t app_timer_cnt_get(void)
+{
+    return (uint32_t)(xTaskGetTickCount() * 32U);
+}
+
+void Sleep(uint32_t ms)
+{
+    if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING)
+    {
+        vTaskDelay(pdMS_TO_TICKS(ms));
+    }
+    else
+    {
+        nrf_delay_ms(ms);
+    }
+}
+
+void reset_DWIC(void)
+{
+    nrf_gpio_cfg_output(NRF_GPIO_PIN_MAP(0, 23));
+    nrf_gpio_pin_clear(NRF_GPIO_PIN_MAP(0, 23));
+    nrf_delay_ms(2);
+    nrf_gpio_cfg_input(NRF_GPIO_PIN_MAP(0, 23), NRF_GPIO_PIN_NOPULL);
+    nrf_delay_ms(5);
+}
+
+void port_set_dw_ic_spi_fastrate(void)
+{
+    /* Managed by qplatform SPI3 */
+}
+
+void port_set_dw_ic_spi_slowrate(void)
+{
+    /* Managed by qplatform SPI3 */
+}
+
+/* dwt_wakeup_ic is provided by deca_compat.c (via qpwr_uwb_wakeup).
+ * Because state_default calls dwt_entersleep() directly without qpwr_uwb_sleep(),
+ * qpwr's internal is_sleeping flag stays false and skips wakeup.
+ * Pulse VOTA's hardware WAKEUP pin (P0.29) directly as in the original SDK. */
+void vota_uwb_wakeup_pin(void)
+{
+    nrf_gpio_cfg_output(NRF_GPIO_PIN_MAP(0, 29));
+    nrf_gpio_pin_set(NRF_GPIO_PIN_MAP(0, 29));
+    nrf_delay_us(500);
+    nrf_gpio_pin_clear(NRF_GPIO_PIN_MAP(0, 29));
+}
+
+void vota_uwb_raw_init(void)
+{
+    if (!s_qplat_active)
+    {
+        if (qplatform_init() == QERR_SUCCESS)
+        {
+            s_qplat_active = true;
+        }
+    }
+}
+
+void vota_fira_twr_enter(void)
+{
+    if (s_fira_twr_active)
+        return;
+
+    if (s_qplat_active)
+    {
+        qplatform_deinit();
+        s_qplat_active = false;
+    }
+
+    fira_vota_start();
+    s_fira_twr_active = true;
+}
+
+void vota_fira_twr_exit(void)
+{
+    if (!s_fira_twr_active)
+        return;
+
+    fira_vota_stop();
+    s_fira_twr_active = false;
+
+    /* Restore full raw UL-TDoA configuration (channel, preamble, TXRF, LNA/PA, sleep) */
+    uwb_config_init();
+    dwt_entersleep(DWT_DW_IDLE);
+}
+
+bool vota_is_fira_twr_active(void)
+{
+    return s_fira_twr_active;
+}
+
+void waitforsysstatus(uint32_t *lo_result, uint32_t *hi_result, uint32_t lo_mask, uint32_t hi_mask)
+{
+    uint32_t lo_result_tmp = 0;
+    uint32_t hi_result_tmp = 0;
+    uint32_t timeout = 100000;
+
+    while (timeout--)
+    {
+        lo_result_tmp = dwt_readsysstatuslo();
+        hi_result_tmp = dwt_readsysstatushi();
+        if (((lo_result_tmp & lo_mask) != 0) || ((hi_result_tmp & hi_mask) != 0))
+        {
+            break;
+        }
+    }
+
+    if (lo_result != NULL)
+    {
+        *lo_result = lo_result_tmp;
+    }
+    if (hi_result != NULL)
+    {
+        *hi_result = hi_result_tmp;
+    }
+}
