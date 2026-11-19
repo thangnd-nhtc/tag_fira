@@ -11,6 +11,7 @@
 #include "shim/deca_probe_interface.h"
 #include "fira_app_config.h"
 #include "SEGGER_RTT.h"
+#include "button_led.h"
 
 extern bool fira_vota_start(void);
 extern void fira_vota_stop(void);
@@ -181,6 +182,8 @@ void vota_fira_twr_exit(void)
 
     fira_vota_stop();
     s_fira_twr_active = false;
+    LED1_OFF();
+    LED2_OFF();
     vTaskDelay(pdMS_TO_TICKS(2));
 
     /* Restore full raw UL-TDoA configuration (channel, preamble, TXRF, LNA/PA, sleep) */

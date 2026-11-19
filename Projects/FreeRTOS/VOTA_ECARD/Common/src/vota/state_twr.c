@@ -13,12 +13,6 @@ static volatile bool     s_twr_ul_tx_due     = false;
 static volatile uint16_t s_twr_ul_elapsed_ms = 0;
 static uint32_t          s_twr_last_tick     = 0;
 
-/* Called from FiRa TWR notification callback whenever ranging with Base C succeeds. */
-void vota_twr_keepalive(void)
-{
-    time_out_twr = 0;
-}
-
 void handle_TwrState(void)
 {
     flash_loop_task();
@@ -91,6 +85,7 @@ void handle_TwrState_Timer(void)
     {
         time_out_twr    = 0;
         s_twr_ul_tx_due = false;
+        printf_TRILE(">>> [STATE_TWR]: BLE TIMEOUT (%ums) -> STATE_DEFAULT\n", (unsigned)TWR_TIMEOUT_MS);
         /* Only change STATE here; update_State_Loop() in vota_main_task performs vota_fira_twr_exit(). */
         STATE = STATE_DEFAULT;
     }
