@@ -114,7 +114,7 @@ static void vota_main_task(void *pvParameters)
         uart_handle_check();
         SEGGER_RTT_RX();
         handle_State_Loop();
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(pdMS_TO_TICKS((flag.state.sos || flag.uart.start) ? 5 : 50));
     }
 }
 

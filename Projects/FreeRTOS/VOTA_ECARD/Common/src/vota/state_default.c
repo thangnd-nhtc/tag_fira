@@ -7,6 +7,7 @@ static uint32_t cnt_sleep_mode = 0;
 
 static uint32_t last_tick    = 0;
 static uint32_t current_tick = 0;
+static bool s_sleep_logged   = false;
 
 static void sys_transmit_terminal_alert()
 {
@@ -59,19 +60,23 @@ void handle_DefaultState_Loop()
 
         if(is_sleep_allowed)
         {
-                if(!flag.ble.scan.evt)
-                {
-                    printf_TRILE("==> [nRF52]: ENTER SLEEP MODE\n");
-                }
-
-            __WFI();
-        } 
+            if(!flag.ble.scan.evt && !s_sleep_logged)
+            {
+                printf_TRILE("==> [nRF52]: ENTER SLEEP MODE\n");
+                s_sleep_logged = true;
+            }
+        }
+        else
+        {
+            s_sleep_logged = false;
+        }
 
     #endif
 }
 
 void handle_DefaultState_Timer()
 {
+    s_sleep_logged = false;
     if(flag.ble.scan.evt) { flag.ble.scan.evt = false;}
 
     sys_transmit_terminal_alert();
