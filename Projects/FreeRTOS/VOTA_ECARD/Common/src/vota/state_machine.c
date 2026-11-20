@@ -325,6 +325,7 @@ static void update_State_Loop()
                 case STATE_FIRA:
                 {
                     default_state_clear_pending_tx();
+                    fira_state_reset_retries();
                     flag.state.fira = true;
                     time_out_fira = 0;
 

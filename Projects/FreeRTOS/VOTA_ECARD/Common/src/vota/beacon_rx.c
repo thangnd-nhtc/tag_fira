@@ -1047,10 +1047,15 @@ void beacon_data_parse(ble_gap_evt_adv_report_t const * p_adv_report)
 
     while (index < data_len)
     {
-        uint8_t field_len  = p_data[index];
+        uint8_t field_len = p_data[index];
+        if (field_len == 0 || (index + 1U + field_len) > data_len)
+        {
+            break;
+        }
         uint8_t field_type = p_data[index + 1];
 
-        if (field_type == BLE_GAP_AD_TYPE_MANUFACTURER_SPECIFIC_DATA)
+        if (field_type == BLE_GAP_AD_TYPE_MANUFACTURER_SPECIFIC_DATA &&
+            field_len >= (1U + sizeof(beacon_frame_t)))
         {
             beacon_frame_t * p_temp = (beacon_frame_t *)&p_data[index + 2];
 

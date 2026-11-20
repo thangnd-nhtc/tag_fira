@@ -69,6 +69,7 @@ extern uint16_t time_out_stop_uwb;
 
 void handle_TwrState();
 void handle_FiraState(void);
+void fira_state_reset_retries(void);
 
 //***********************************
 

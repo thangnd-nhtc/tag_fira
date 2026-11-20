@@ -12,6 +12,14 @@ volatile uint16_t time_out_fira = 0;
 static volatile bool     s_fira_ul_tx_due     = false;
 static volatile uint16_t s_fira_ul_elapsed_ms = 0;
 static uint32_t          s_fira_last_tick     = 0;
+static uint8_t           s_fira_enter_retries = 0;
+
+void fira_state_reset_retries(void)
+{
+    s_fira_enter_retries = 0;
+    s_fira_ul_tx_due     = false;
+    s_fira_ul_elapsed_ms = 0;
+}
 
 void handle_FiraState(void)
 {
@@ -23,6 +31,29 @@ void handle_FiraState(void)
         s_fira_ul_elapsed_ms = 0;
         s_fira_last_tick     = app_timer_cnt_get();
         vota_fira_twr_enter();
+
+        if (!vota_is_fira_twr_active())
+        {
+            s_fira_enter_retries++;
+            printf_TRILE(">>> [STATE_FIRA]: START FAIL (%u/3)\n", (unsigned)s_fira_enter_retries);
+            if (s_fira_enter_retries >= 3U)
+            {
+                s_fira_enter_retries = 0;
+#if VOTA_TEST_ALWAYS_FIRA
+                vTaskDelay(pdMS_TO_TICKS(1000));
+#else
+                printf_TRILE(">>> [STATE_FIRA]: ABORT -> STATE_DEFAULT\n");
+                STATE = STATE_DEFAULT;
+                return;
+#endif
+            }
+            else
+            {
+                vTaskDelay(pdMS_TO_TICKS(200));
+            }
+            return;
+        }
+        s_fira_enter_retries = 0;
     }
 
 #if FIRA_UL_TDOA_ENABLE

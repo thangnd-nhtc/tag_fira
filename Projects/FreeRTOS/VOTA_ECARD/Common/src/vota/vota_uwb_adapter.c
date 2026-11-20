@@ -177,17 +177,24 @@ void vota_fira_twr_enter(void)
 
 void vota_fira_twr_exit(void)
 {
-    if (!s_fira_twr_active)
-        return;
+    bool was_fira_active = s_fira_twr_active;
 
-    fira_vota_stop();
-    s_fira_twr_active = false;
+    if (s_fira_twr_active)
+    {
+        fira_vota_stop();
+        s_fira_twr_active = false;
+    }
+
     LED1_OFF();
     LED2_OFF();
-    vTaskDelay(pdMS_TO_TICKS(2));
 
-    /* Restore full raw UL-TDoA configuration (channel, preamble, TXRF, LNA/PA, sleep) */
-    uwb_config_init();
+    /* Always restore SPI3 + raw UL-TDoA configuration even if fira_vota_start() failed
+     * after qplatform_deinit() left s_qplat_active == false. */
+    if (was_fira_active || !s_qplat_active)
+    {
+        vTaskDelay(pdMS_TO_TICKS(2));
+        uwb_config_init();
+    }
 }
 
 /* Session-level TDM: pause FiRa RESPF briefly, transmit one raw UL-TDoA frame, then resume FiRa.
