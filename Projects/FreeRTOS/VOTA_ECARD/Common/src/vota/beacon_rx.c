@@ -1,7 +1,21 @@
 #include "beacon_rx.h"
+#include "FreeRTOS.h"
+#include "task.h"
 
 static bool beacon_rx_ack  = false;
 static uint8_t beacon_rx_type = 0; // 0: Mismatch | 1: Specific Match (Target/MAC) | 2: Broadcast Match.
+
+#define FIRA_DHCP_OFFER_WAIT_MS 2500U
+static TickType_t s_fira_dhcp_ack_tick = 0;
+static bool       s_fira_dhcp_ack_sent = false;
+
+static bool is_valid_fira_dhcp_value(uint8_t value)
+{
+    uint8_t sess_idx = (uint8_t)((value >> 4) & 0x0FU);
+    uint8_t slot     = (uint8_t)(value & 0x0FU);
+    return (sess_idx < VOTA_FIRA_MAX_SESSIONS_PROTO) &&
+           (slot >= 1U) && (slot <= VOTA_FIRA_MAX_SLOTS_PER_SESS);
+}
 
 uint32_t beacon_request_time_out = 0;
 
@@ -543,7 +557,9 @@ static bool process_config_cmd(uint8_t cmd_pos, uint8_t value)
  */
 static bool process_state_cmd(uint8_t cmd_pos, uint8_t value) 
 {
-    if (cmd_pos < BCN_STATE_COUNT && value == 0xFF) 
+    bool is_fira_dhcp_val = (cmd_pos == BCN_STATE_FIRA) && is_valid_fira_dhcp_value(value);
+
+    if (cmd_pos < BCN_STATE_COUNT && (value == 0xFF || is_fira_dhcp_val)) 
     {
         if(flag.state.sos || STATE == STATE_SOS)
         {
@@ -587,7 +603,16 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
                 {
                         #if (DEVICE == VOTA_ECARD)
 
-                            case BCN_STATE_DEFAULT:  { STATE = STATE_DEFAULT; break; }
+                            case BCN_STATE_DEFAULT:
+                            {
+                                STATE = STATE_DEFAULT;
+                                if (REF_STATE == STATE_FIRA || STATE == STATE_FIRA)
+                                {
+                                    /* Skip 1s BLE ACK stall when exiting FiRa so UL-TDoA resumes immediately. */
+                                    beacon_rx_type = 0;
+                                }
+                                break;
+                            }
                             case BCN_STATE_OFF_UWB:  { if(REF_STATE == STATE_DEFAULT) {STATE = STATE_OFF_UWB;}  break; }
                             case BCN_STATE_SOS:      { STATE = STATE_SOS;}      break; 
                             case BCN_STATE_IDENTIFY: { if(REF_STATE == STATE_DEFAULT) {STATE = STATE_IDENTIFY;} break; }
@@ -636,25 +661,78 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
                         {
                             #if (DEVICE == VOTA_ECARD)
 
-                                if(abs(rssi_beacon_rev) < 68 && REF_STATE == STATE_DEFAULT && beacon_rx_type == 2)
+                                /* 1) Broadcast Discover / Lease Refresh (id_des = FF..FF, value = 0xFF) */
+                                if (beacon_rx_type == 2 && value == 0xFF)
                                 {
-                                    STATE = STATE_FIRA; time_out_fira = 0; beacon_rx_type = 1; flag.base_satelite = true; break;
+                                    if (abs(rssi_beacon_rev) < 68 && REF_STATE == STATE_DEFAULT && STATE == STATE_DEFAULT)
+                                    {
+                                        TickType_t now = xTaskGetTickCount();
+                                        if (!s_fira_dhcp_ack_sent ||
+                                            (now - s_fira_dhcp_ack_tick) >= pdMS_TO_TICKS(FIRA_DHCP_OFFER_WAIT_MS))
+                                        {
+                                            /* BLE DHCP Discover: stay in STATE_DEFAULT and emit 1s BLE ACK carrying ID_MAC_FRAME[5].
+                                             * Cooldown keeps BLE scan active afterward to receive Base's unicast Offer. */
+                                            s_fira_dhcp_ack_tick = now;
+                                            s_fira_dhcp_ack_sent = true;
+                                            beacon_rx_type = 1;
+                                            flag.base_satelite = true;
+                                        }
+                                        else
+                                        {
+                                            beacon_rx_type = 0;
+                                        }
+                                    }
+                                    else if ((REF_STATE == STATE_FIRA || STATE == STATE_FIRA) && abs(rssi_beacon_rev) < 78)
+                                    {
+                                        /* Already in FiRa: refresh 10s lease silently without 1s BLE ACK stall. */
+                                        time_out_fira = 0;
+                                        beacon_rx_type = 0;
+                                    }
+                                    else
+                                    {
+                                        beacon_rx_type = 0;
+                                    }
                                 }
-
-                                else if(beacon_rx_type == 1 && REF_STATE == STATE_DEFAULT)
+                                /* 2) Unicast BLE DHCP Offer (id_des = ID_MAC_FRAME/ID_TAG_FRAME, value = [sess_idx<<4 | slot 1..8]) */
+                                else if (beacon_rx_type == 1 && is_fira_dhcp_val)
                                 {
-                                    STATE = STATE_FIRA; time_out_fira = 0; break;
-                                }
+                                    uint32_t sid  = VOTA_FIRA_BASE_SESSION_ID + (uint32_t)((value >> 4) & 0x0FU);
+                                    uint16_t addr = (uint16_t)(value & 0x0FU);
 
-                                else if((REF_STATE == STATE_FIRA || STATE == STATE_FIRA) &&
-                                        (beacon_rx_type == 1 || (beacon_rx_type == 2 && abs(rssi_beacon_rev) < 78)))
-                                {
-                                    time_out_fira = 0;
-                                    /* Already in FiRa: refresh 10s lease silently without 1s BLE ACK stall. */
+                                    s_fira_dhcp_ack_sent = false;
+                                    /* Jump into STATE_FIRA immediately without 1s Offer ACK stall;
+                                     * DK-05 confirms Tag presence directly via UWB PROBING -> IN_ZONE. */
                                     beacon_rx_type = 0;
-                                    break;
-                                }
 
+                                    if (REF_STATE == STATE_DEFAULT)
+                                    {
+                                        vota_fira_set_assigned_slot(sid, addr);
+                                        STATE = STATE_FIRA;
+                                        time_out_fira = 0;
+                                    }
+                                    else if (REF_STATE == STATE_FIRA || STATE == STATE_FIRA)
+                                    {
+                                        time_out_fira = 0;
+                                        vota_fira_set_assigned_slot(sid, addr);
+                                    }
+                                }
+                                /* 3) Unicast legacy direct start (value = 0xFF -> Session 42, slot 1) */
+                                else if (beacon_rx_type == 1 && value == 0xFF)
+                                {
+                                    s_fira_dhcp_ack_sent = false;
+                                    beacon_rx_type = 0;
+
+                                    if (REF_STATE == STATE_DEFAULT)
+                                    {
+                                        vota_fira_set_assigned_slot(VOTA_FIRA_BASE_SESSION_ID, 0x0001U);
+                                        STATE = STATE_FIRA;
+                                        time_out_fira = 0;
+                                    }
+                                    else if (REF_STATE == STATE_FIRA || STATE == STATE_FIRA)
+                                    {
+                                        time_out_fira = 0;
+                                    }
+                                }
                                 else
                                 {
                                     beacon_rx_type = 0;

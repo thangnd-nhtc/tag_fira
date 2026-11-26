@@ -71,6 +71,15 @@ void handle_TwrState();
 void handle_FiraState(void);
 void fira_state_reset_retries(void);
 
+#define VOTA_FIRA_BASE_SESSION_ID    42U
+#define VOTA_FIRA_MAX_SESSIONS_PROTO 8U
+#define VOTA_FIRA_MAX_SLOTS_PER_SESS 8U
+#define VOTA_FIRA_BLOCK_DURATION_MS  1000U
+
+void vota_fira_set_assigned_slot(uint32_t session_id, uint16_t short_addr);
+bool vota_fira_needs_reconfig(void);
+void vota_fira_restart_with_new_slot(void);
+
 //***********************************
 
 void handle_button_airplan(uint16_t timer_int_ms);

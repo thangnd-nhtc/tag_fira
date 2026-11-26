@@ -88,10 +88,8 @@ enum qerr crypto_init(void)
 
 enum qerr crypto_deinit(void)
 {
-    if (crypto_ctx.is_initialized)
-        return nrf_error_to_qerr(nrf_crypto_uninit());
-
-    crypto_ctx.is_initialized = false;
+    /* Keep nrf_crypto + hardware RNG initialized across FiRa TDM stop/start cycles
+     * to avoid Newlib heap churn and uninitialized RNG state on re-entry. */
     return QERR_SUCCESS;
 }
 
@@ -154,7 +152,10 @@ enum qerr crypto_aead_aes_ccm_star_128_create(void **ccm_star_ctx, const uint8_t
 
     r = nrf_crypto_aead_init(ccm_ctx, &g_nrf_crypto_aes_ccm_128_info, (uint8_t *)key);
     if (r)
+    {
+        qfree(ccm_ctx);
         return nrf_error_to_qerr(r);
+    }
     *ccm_star_ctx = ccm_ctx;
 
     return QERR_SUCCESS;

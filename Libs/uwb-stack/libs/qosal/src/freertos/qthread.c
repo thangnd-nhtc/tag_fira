@@ -66,6 +66,7 @@ void vApplicationGetIdleTaskMemory(StaticTask_t **ppx_idle_task_tcb_buffer,
 struct qthread {
 	TaskHandle_t handler;
 	StaticTask_t task_buffer;
+	bool self_deleted;
 };
 
 struct qthread *qthread_create(qthread_func thread_function, void *arg, const char *name,
@@ -87,6 +88,7 @@ struct qthread *qthread_create(qthread_func thread_function, void *arg, const ch
 	if (!thread)
 		return NULL;
 	thread->handler = NULL;
+	thread->self_deleted = false;
 
 	new_prio = (QTHREAD_PRIORITY_MAX - 1) - prio;
 
@@ -105,12 +107,25 @@ struct qthread *qthread_create(qthread_func thread_function, void *arg, const ch
 
 enum qerr qthread_join(struct qthread *thread)
 {
+	if (!thread)
+		return QERR_EINVAL;
+
 	do {
 		if (eTaskGetState(thread->handler) != eRunning)
 			break;
 
 		vTaskDelay(portTICK_PERIOD_MS);
 	} while (1);
+
+	if (thread->self_deleted) {
+		/* Wait deterministically until FreeRTOS Idle task runs prvCheckTasksWaitingTermination()
+		 * and unlinks xStateListItem (xDummy3[0]) from xTasksWaitingTermination before freeing. */
+		const ListItem_t *state_item = (const ListItem_t *)&thread->task_buffer.xDummy3[0];
+		while (listLIST_ITEM_CONTAINER(state_item) != NULL) {
+			vTaskDelay(portTICK_PERIOD_MS);
+		}
+		qfree(thread);
+	}
 
 	return QERR_SUCCESS;
 }
@@ -123,6 +138,14 @@ enum qerr qthread_delete(struct qthread *thread)
 		return QERR_EINVAL;
 
 	handler = thread->handler;
+	if (handler == xTaskGetCurrentTaskHandle()) {
+		/* Self-deleting thread (e.g. llhw_mcps_task): vTaskDelete(NULL) never returns,
+		 * so defer qfree(thread) to qthread_join() after Idle task cleanup. */
+		thread->self_deleted = true;
+		vTaskDelete(NULL);
+		return QERR_SUCCESS;
+	}
+
 	vTaskDelete(handler);
 	qfree(thread);
 

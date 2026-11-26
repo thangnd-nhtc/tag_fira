@@ -14,6 +14,7 @@
 
 #include <stdint.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 
 #include "fira_app_config.h"
@@ -38,8 +39,25 @@
 static struct uwbmac_context *uwbmac_ctx = NULL;
 static struct fira_context fira_ctx;
 
-#define STR_SIZE (256)
+#define STR_SIZE (512)
 #define TEN_TO_6 1000000
+
+static void fira_buf_append(struct string_measurement *buf, int *pos, const char *fmt, ...)
+{
+    if (!buf || !buf->str || !pos || *pos < 0 || *pos >= (int)buf->len - 1)
+    {
+        return;
+    }
+    int avail = (int)buf->len - *pos;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(&buf->str[*pos], (size_t)avail, fmt, ap);
+    va_end(ap);
+    if (n > 0)
+    {
+        *pos += (n < avail) ? n : (avail - 1);
+    }
+}
 
 static uint32_t session_id = 42;
 static uint32_t session_handle = 0;
@@ -49,6 +67,7 @@ static void fira_range_diagnostics_ntf_cb(const struct fira_ranging_info *info, 
 static void fira_session_status_ntf_cb(const struct fira_session_status_ntf_content *status, void *user_data);
 static void fira_helper_ntfs_cb(enum fira_helper_cb_type cb_type, const void *content, void *user_data);
 static struct string_measurement output_result;
+void fira_vota_on_ranging_round_done(bool ok);
 
 void fira_set_default_params(bool controller)
 {
@@ -854,7 +873,8 @@ static char *fira_range_diagnostics_ntf_frame_status_to_string(uint8_t frame_sta
 
 static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *results, void *user_data)
 {
-    if (results->n_measurements > 0 && results->measurements[0].status == 0)
+    bool round_ok = (results->n_measurements > 0 && results->measurements[0].status == 0);
+    if (round_ok)
     {
         bsp_board_led_invert(0);
         bsp_board_led_off(1);
@@ -864,47 +884,48 @@ static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *
         bsp_board_led_off(0);
         bsp_board_led_invert(1);
     }
+    fira_vota_on_ranging_round_done(round_ok);
     int len = 0;
     struct string_measurement *str_result = (struct string_measurement *)user_data;
     struct fira_twr_measurements *rm;
 
-    len += snprintf(&str_result->str[len], str_result->len, "SESSION_INFO_NTF: ");
-    len += snprintf(&str_result->str[len], str_result->len - len, "{session_handle=%" PRIu32 "", results->info->session_handle);
-    len += snprintf(&str_result->str[len], str_result->len - len, ", sequence_number=%" PRIu32 "", results->info->sequence_number);
-    len += snprintf(&str_result->str[len], str_result->len - len, ", block_index=%" PRIu32 "", results->info->block_index);
-    len += snprintf(&str_result->str[len], str_result->len - len, ", n_measurements=%d", results->n_measurements);
+    fira_buf_append(str_result, &len, "SESSION_INFO_NTF: ");
+    fira_buf_append(str_result, &len, "{session_handle=%" PRIu32 "", results->info->session_handle);
+    fira_buf_append(str_result, &len, ", sequence_number=%" PRIu32 "", results->info->sequence_number);
+    fira_buf_append(str_result, &len, ", block_index=%" PRIu32 "", results->info->block_index);
+    fira_buf_append(str_result, &len, ", n_measurements=%d", results->n_measurements);
 
     for (int i = 0; i < results->n_measurements; i++)
     {
         if (i > 0)
-            len += snprintf(&str_result->str[len], str_result->len - len, ";");
+            fira_buf_append(str_result, &len, ";");
 
         rm = (struct fira_twr_measurements *)(&results->measurements[i]);
 
-        len += snprintf(&str_result->str[len], str_result->len - len, "\r\n\r [mac_address=0x%04x, status=\"%s\"", rm->short_addr, fira_session_info_ntf_twr_status_to_string(rm->status));
+        fira_buf_append(str_result, &len, "\r\n\r [mac_address=0x%04x, status=\"%s\"", rm->short_addr, fira_session_info_ntf_twr_status_to_string(rm->status));
 
         if (rm->status == 0)
         {
-            len += snprintf(&str_result->str[len], str_result->len - len, ", distance[cm]=%d", (int)rm->distance_cm);
+            fira_buf_append(str_result, &len, ", distance[cm]=%d", (int)rm->distance_cm);
 
             if (rm->local_aoa_measurements[0].aoa_fom_100 > 0)
-                len += snprintf(&str_result->str[len], str_result->len - len, ", loc_az_pdoa=%0.2f, loc_az=%0.2f", convert_aoa_2pi_q16_to_deg(rm->local_aoa_measurements[0].pdoa_2pi), convert_aoa_2pi_q16_to_deg(rm->local_aoa_measurements[0].aoa_2pi));
+                fira_buf_append(str_result, &len, ", loc_az_pdoa=%0.2f, loc_az=%0.2f", convert_aoa_2pi_q16_to_deg(rm->local_aoa_measurements[0].pdoa_2pi), convert_aoa_2pi_q16_to_deg(rm->local_aoa_measurements[0].aoa_2pi));
 
             if (rm->local_aoa_measurements[1].aoa_fom_100 > 0)
-                len += snprintf(&str_result->str[len], str_result->len - len, ", loc_el_pdoa=%0.2f, loc_el=%0.2f", convert_aoa_2pi_q16_to_deg(rm->local_aoa_measurements[1].pdoa_2pi), convert_aoa_2pi_q16_to_deg(rm->local_aoa_measurements[1].aoa_2pi));
+                fira_buf_append(str_result, &len, ", loc_el_pdoa=%0.2f, loc_el=%0.2f", convert_aoa_2pi_q16_to_deg(rm->local_aoa_measurements[1].pdoa_2pi), convert_aoa_2pi_q16_to_deg(rm->local_aoa_measurements[1].aoa_2pi));
 
             if (rm->remote_aoa_azimuth_fom_100 > 0)
-                len += snprintf(&str_result->str[len], str_result->len - len, ", rmt_az=%0.2f", convert_aoa_2pi_q16_to_deg(rm->remote_aoa_azimuth_2pi));
+                fira_buf_append(str_result, &len, ", rmt_az=%0.2f", convert_aoa_2pi_q16_to_deg(rm->remote_aoa_azimuth_2pi));
 
             if (rm->remote_aoa_elevation_fom_100 > 0)
-                len += snprintf(&str_result->str[len], str_result->len - len, ", rmt_el=%0.2f", convert_aoa_2pi_q16_to_deg(rm->remote_aoa_elevation_pi));
+                fira_buf_append(str_result, &len, ", rmt_el=%0.2f", convert_aoa_2pi_q16_to_deg(rm->remote_aoa_elevation_pi));
 
             if (rm->rssi)
-                len += snprintf(&str_result->str[len], str_result->len - len, ", RSSI[dBm]=%0.1f", convert_rssi_q7_to_dbm(rm->rssi));
+                fira_buf_append(str_result, &len, ", RSSI[dBm]=%0.1f", convert_rssi_q7_to_dbm(rm->rssi));
         }
-        len += snprintf(&str_result->str[len], str_result->len - len, "]");
+        fira_buf_append(str_result, &len, "]");
     }
-    len += snprintf(&str_result->str[len], str_result->len - len, "}\r\n");
+    fira_buf_append(str_result, &len, "}\r\n");
     reporter_instance.print((char *)str_result->str, len);
 #if CONFIG_LOG
     SEGGER_RTT_WriteString(0, str_result->str);
@@ -921,8 +942,8 @@ static void fira_range_diagnostics_ntf_cb(const struct fira_ranging_info *info, 
     int len = 0;
     struct string_measurement *str_result = (struct string_measurement *)user_data;
 
-    len += snprintf(&str_result->str[len], str_result->len, "RANGE_DIAGNOSTICS_NTF: ");
-    len += snprintf(&str_result->str[len], str_result->len - len, "{n_reports=%d", (int)diagnostics_info->nb_reports);
+    fira_buf_append(str_result, &len, "RANGE_DIAGNOSTICS_NTF: ");
+    fira_buf_append(str_result, &len, "{n_reports=%d", (int)diagnostics_info->nb_reports);
     reporter_instance.print((char *)str_result->str, len);
 
     struct frame_report *current_report = diagnostics_info->reports;
@@ -935,39 +956,39 @@ static void fira_range_diagnostics_ntf_cb(const struct fira_ranging_info *info, 
         len = 0;
         str_result = (struct string_measurement *)user_data;
 
-        len += snprintf(&str_result->str[len], str_result->len, "\r\n\r [msg_id=%s", fira_range_diagnostics_ntf_msg_id_to_string(current_report->msg_id));
-        len += snprintf(&str_result->str[len], str_result->len - len, ", action=%s", fira_range_diagnostics_ntf_action_to_string(current_report->action));
-        len += snprintf(&str_result->str[len], str_result->len - len, ", antenna_set=%u", current_report->antenna_set);
-        len += snprintf(&str_result->str[len], str_result->len - len, ", frame_status={%s}", fira_range_diagnostics_ntf_frame_status_to_string(current_report->extra_status));
-        len += snprintf(&str_result->str[len], str_result->len - len, ", cfo_present=%d", current_report->cfo_present);
+        fira_buf_append(str_result, &len, "\r\n\r [msg_id=%s", fira_range_diagnostics_ntf_msg_id_to_string(current_report->msg_id));
+        fira_buf_append(str_result, &len, ", action=%s", fira_range_diagnostics_ntf_action_to_string(current_report->action));
+        fira_buf_append(str_result, &len, ", antenna_set=%u", current_report->antenna_set);
+        fira_buf_append(str_result, &len, ", frame_status={%s}", fira_range_diagnostics_ntf_frame_status_to_string(current_report->extra_status));
+        fira_buf_append(str_result, &len, ", cfo_present=%d", current_report->cfo_present);
 
         if (current_report->cfo_present)
         {
             /* Convert Q26 to hundredths of ppm: cfo_ppm = cfo_q26 * 100 * 2^10 / 2^26 */
             int32_t cfo_100ppm = (int32_t)((((int64_t)current_report->cfo_q26) * 100 * TEN_TO_6) >> 26);
-            len += snprintf(&str_result->str[len], str_result->len - len, ", cfo_ppm=%" PRIi32 ".%u", cfo_100ppm / 100, abs(cfo_100ppm) % 100);
+            fira_buf_append(str_result, &len, ", cfo_ppm=%" PRIi32 ".%u", cfo_100ppm / 100, abs(cfo_100ppm) % 100);
         }
-        len += snprintf(&str_result->str[len], str_result->len - len, ", nb_aoa=%u", current_report->nb_aoa);
+        fira_buf_append(str_result, &len, ", nb_aoa=%u", current_report->nb_aoa);
 
         struct aoa_measurement *current_aoa_meas = current_report->aoas;
 
-        for (int i = 0; i < current_report->nb_aoa; i++)
+        for (int j = 0; j < current_report->nb_aoa; j++)
         {
             if (current_aoa_meas == NULL)
                 return;
 
-            len += snprintf(&str_result->str[len], str_result->len - len, "\r\n\r tdoa=%i", current_aoa_meas->tdoa);
-            len += snprintf(&str_result->str[len], str_result->len - len, ", pdoa=%i", current_aoa_meas->pdoa);
-            len += snprintf(&str_result->str[len], str_result->len - len, ", aoa=%i", current_aoa_meas->aoa);
-            len += snprintf(&str_result->str[len], str_result->len - len, ", fom=%u", current_aoa_meas->fom);
-            len += snprintf(&str_result->str[len], str_result->len - len, ", type=%u", current_aoa_meas->type);
+            fira_buf_append(str_result, &len, "\r\n\r tdoa=%i", current_aoa_meas->tdoa);
+            fira_buf_append(str_result, &len, ", pdoa=%i", current_aoa_meas->pdoa);
+            fira_buf_append(str_result, &len, ", aoa=%i", current_aoa_meas->aoa);
+            fira_buf_append(str_result, &len, ", fom=%u", current_aoa_meas->fom);
+            fira_buf_append(str_result, &len, ", type=%u", current_aoa_meas->type);
 
             current_aoa_meas = current_aoa_meas->next;
         }
 
-        len += snprintf(&str_result->str[len], str_result->len - len, "]");
+        fira_buf_append(str_result, &len, "]");
         if (i < (diagnostics_info->nb_reports - 1))
-            len += snprintf(&str_result->str[len], str_result->len - len, ";");
+            fira_buf_append(str_result, &len, ";");
 
         reporter_instance.print((char *)str_result->str, len);
 
@@ -977,12 +998,21 @@ static void fira_range_diagnostics_ntf_cb(const struct fira_ranging_info *info, 
     len = 0;
     str_result = (struct string_measurement *)user_data;
 
-    len += snprintf(&str_result->str[len], str_result->len, "}\r\n");
+    fira_buf_append(str_result, &len, "}\r\n");
     reporter_instance.print((char *)str_result->str, len);
 #if CONFIG_LOG
     SEGGER_RTT_WriteString(0, str_result->str);
     SEGGER_RTT_WriteString(0, "\r\n");
 #endif
+}
+
+__attribute__((weak)) void fira_vota_on_session_stopped(void)
+{
+}
+
+__attribute__((weak)) void fira_vota_on_ranging_round_done(bool ok)
+{
+    (void)ok;
 }
 
 static void fira_session_status_ntf_cb(const struct fira_session_status_ntf_content *status, void *user_data)
@@ -997,6 +1027,11 @@ static void fira_session_status_ntf_cb(const struct fira_session_status_ntf_cont
 #if CONFIG_LOG
     SEGGER_RTT_WriteString(0, str_result->str);
 #endif
+    if (status->state == QUWBS_FBS_SESSION_STATE_IDLE &&
+        status->reason_code == QUWBS_FBS_REASON_CODE_SESSION_STOPPED_DUE_TO_INBAND_SIGNAL)
+    {
+        fira_vota_on_session_stopped();
+    }
 }
 
 /** @brief is a service function which starts the FiRa TWR top-level  application. */
@@ -1062,11 +1097,22 @@ void fira_helper_controlee(const void *arg)
     fira_app(false, (void *)get_fira_config());
 }
 
-bool fira_vota_start(void)
+bool fira_vota_start_ex(uint32_t session_id, uint16_t short_addr, uint32_t block_duration_ms, bool one_to_many)
 {
     fira_set_default_params(false);
-    get_fira_config()->app_type = FIRA_APP_RESPF;
-    if (fira_app_process_init(false, (void *)get_fira_config()) == _NO_ERR)
+    fira_param_t *cfg = get_fira_config();
+    cfg->app_type = FIRA_APP_RESPF;
+    cfg->session_id = session_id;
+    cfg->session.short_addr = short_addr;
+    if (block_duration_ms > 0U)
+    {
+        cfg->session.block_duration_ms = block_duration_ms;
+    }
+    cfg->session.multi_node_mode = one_to_many
+        ? FIRA_MULTI_NODE_MODE_ONE_TO_MANY
+        : FIRA_MULTI_NODE_MODE_UNICAST;
+
+    if (fira_app_process_init(false, (void *)cfg) == _NO_ERR)
     {
         fira_app_process_start();
         if (started)
@@ -1076,6 +1122,14 @@ bool fira_vota_start(void)
         fira_terminate();
     }
     return false;
+}
+
+bool fira_vota_start(void)
+{
+    return fira_vota_start_ex(FIRA_DEFAULT_SESSION_ID,
+                              FIRA_DEFAULT_CONTROLLEE_SHORT_ADDR,
+                              FIRA_DEFAULT_BLOCK_DURATION_MS,
+                              false);
 }
 
 void fira_vota_stop(void)
