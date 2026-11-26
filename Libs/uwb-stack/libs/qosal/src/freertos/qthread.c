@@ -110,19 +110,19 @@ enum qerr qthread_join(struct qthread *thread)
 	if (!thread)
 		return QERR_EINVAL;
 
-	do {
-		if (eTaskGetState(thread->handler) != eRunning)
+	while (1) {
+		eTaskState st = eTaskGetState(thread->handler);
+		if (st != eRunning && st != eReady)
 			break;
-
-		vTaskDelay(portTICK_PERIOD_MS);
-	} while (1);
+		vTaskDelay(1);
+	}
 
 	if (thread->self_deleted) {
 		/* Wait deterministically until FreeRTOS Idle task runs prvCheckTasksWaitingTermination()
 		 * and unlinks xStateListItem (xDummy3[0]) from xTasksWaitingTermination before freeing. */
 		const ListItem_t *state_item = (const ListItem_t *)&thread->task_buffer.xDummy3[0];
-		while (listLIST_ITEM_CONTAINER(state_item) != NULL) {
-			vTaskDelay(portTICK_PERIOD_MS);
+		while (*(void * volatile *)&state_item->pvContainer != NULL) {
+			vTaskDelay(1);
 		}
 		qfree(thread);
 	}

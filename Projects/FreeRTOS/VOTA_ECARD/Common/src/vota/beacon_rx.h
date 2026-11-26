@@ -25,5 +25,6 @@ extern uint32_t beacon_request_time_out;
 
 uint8_t calculate_crc8(uint8_t data);
 void beacon_data_parse(ble_gap_evt_adv_report_t const * p_adv_report);
+bool beacon_rx_is_waiting_fira_offer(void);
 
 #endif // BEACON_RX_H__ 

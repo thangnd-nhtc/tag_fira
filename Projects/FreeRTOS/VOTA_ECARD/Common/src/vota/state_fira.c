@@ -33,9 +33,14 @@ void fira_vota_on_session_stopped(void)
 
 void fira_vota_on_ranging_round_done(bool ok)
 {
-    (void)ok;
     s_fira_last_round_tick = xTaskGetTickCount();
     s_fira_round_seen      = true;
+    if (ok)
+    {
+        /* Authenticated UWB ranging with DK-05 proves Base presence; refresh lease timer
+         * so BLE packet loss or Windows BLE throttling never drops an active Tag! */
+        time_out_fira = 0;
+    }
 }
 
 void fira_state_reset_retries(void)

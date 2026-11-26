@@ -25,5 +25,16 @@ Thumbs.db
 *.jlink
 *.log
 
-# Unused Nordic SDK examples (369 MB, not used by build)
-SDK_BSP/Nordic/SDK_17_1_0/examples/
+# Unused Nordic SDK examples (keep only customized DFU Secure Bootloader)
+SDK_BSP/Nordic/SDK_17_1_0/examples/*
+!SDK_BSP/Nordic/SDK_17_1_0/examples/dfu/
+SDK_BSP/Nordic/SDK_17_1_0/examples/dfu/*
+!SDK_BSP/Nordic/SDK_17_1_0/examples/dfu/dfu_public_key.c
+!SDK_BSP/Nordic/SDK_17_1_0/examples/dfu/secure_bootloader/
+SDK_BSP/Nordic/SDK_17_1_0/examples/dfu/secure_bootloader/*/
+!SDK_BSP/Nordic/SDK_17_1_0/examples/dfu/secure_bootloader/pca10100_s140_ble/
+SDK_BSP/Nordic/SDK_17_1_0/examples/dfu/secure_bootloader/pca10100_s140_ble/ses/Output/**/Obj/
+
+# Never commit DFU signing private keys
+*.pem
+*private*.key

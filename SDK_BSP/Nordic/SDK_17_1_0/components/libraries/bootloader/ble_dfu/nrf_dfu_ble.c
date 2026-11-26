@@ -914,6 +914,32 @@ static uint32_t gap_address_change(void)
 #endif
 
 
+/******************************************************************************/
+
+#include <string.h>
+
+#define CONFIG_FLASH_START_ADDR    0x00076000
+
+/**
+ * @brief Helper function to convert uint32 to string without using sprintf (saves Flash space).
+ */
+static uint32_t fast_u32_to_str(uint32_t val, char * str)
+{
+    char temp[11];
+    uint32_t i = 0, j = 0;
+    if (val == 0) { str[j++] = '0'; }
+    else {
+        while (val > 0) {
+            temp[i++] = (val % 10) + '0';
+            val /= 10;
+        }
+        while (i > 0) { str[j++] = temp[--i]; }
+    }
+    str[j] = '\0';
+    return j; // Return length of the string
+}
+
+
 /**@brief     Function for initializing GAP.
  *
  * @details   This function sets up all necessary GAP (Generic Access Profile) parameters of
@@ -925,6 +951,8 @@ static uint32_t gap_params_init(void)
     ble_gap_conn_sec_mode_t sec_mode;
     uint8_t const *         device_name;
     uint32_t                name_len;
+
+    static char             custom_device_name[25];
 
     BLE_GAP_CONN_SEC_MODE_SET_OPEN(&sec_mode);
 
@@ -942,9 +970,31 @@ static uint32_t gap_params_init(void)
     else
 #endif
     {
-        NRF_LOG_DEBUG("Using default advertising name");
-        device_name = (uint8_t const *)(NRF_DFU_BLE_ADV_NAME);
-        name_len    = strlen(NRF_DFU_BLE_ADV_NAME);
+        //NRF_LOG_DEBUG("Using default advertising name");
+        //device_name = (uint8_t const *)(NRF_DFU_BLE_ADV_NAME);
+        //name_len    = strlen(NRF_DFU_BLE_ADV_NAME);
+
+        // --- START CUSTOM CODE: Read ID_TAG from Flash 0x76000 ---
+        uint32_t id_tag = *(uint32_t *)CONFIG_FLASH_START_ADDR;
+
+        if (id_tag == 0xFFFFFFFF)
+        {
+            // If flash is empty, use the default SDK name
+            device_name = (uint8_t const *)(NRF_DFU_BLE_ADV_NAME);
+            name_len    = strlen(NRF_DFU_BLE_ADV_NAME);
+            NRF_LOG_DEBUG("Flash empty, using default name");
+        }
+        else
+        {
+            // Construct name: "TAG_" + ID
+            memcpy(custom_device_name, "TAG_", 4);
+            uint32_t id_len = fast_u32_to_str(id_tag, &custom_device_name[4]);
+            
+            device_name = (uint8_t const *)custom_device_name;
+            name_len    = 4 + id_len;
+            NRF_LOG_DEBUG("Using Flash ID: %lu as device name", id_tag);
+        }
+        // --- END CUSTOM CODE ---
     }
 
     err_code = sd_ble_gap_device_name_set(&sec_mode, device_name, name_len);
@@ -954,6 +1004,7 @@ static uint32_t gap_params_init(void)
     return err_code;
 }
 
+/******************************************************************************/
 
 static uint32_t ble_stack_init()
 {

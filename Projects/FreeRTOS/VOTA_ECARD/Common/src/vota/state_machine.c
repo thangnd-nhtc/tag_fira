@@ -42,15 +42,23 @@ static void handle_ack_loop()
 
     // Case 1: Check if the total duration (300ms) has elapsed
     // Calculation: (Total target time / Timer interval) = Number of cycles
-    if(packet_ble_ack >= 1000)
+    uint16_t ack_target_ms = beacon_rx_is_waiting_fira_offer() ? 450U : 1000U;
+    if(packet_ble_ack >= ack_target_ms)
     {
         // Reset the ACK packet counter for the next session
         packet_ble_ack = 0;
 
         if(flag.base_satelite) { flag.base_satelite = false; }
 
-        // Re-enable BLE scanning
-        ble_scan_control(1);
+        // Open high-duty-cycle scan (80%) immediately if waiting for FiRa DHCP Offer, else restore scan
+        if (beacon_rx_is_waiting_fira_offer())
+        {
+            scan_ble_request_init();
+        }
+        else
+        {
+            ble_scan_control(1);
+        }
 
         // Revert the wakeup timer to the standard IDLE interval
         wakeup_timer_set(TIMER_INT.DEFAULT);
@@ -410,8 +418,16 @@ void handle_State_Loop()
 
         else 
         {
-            // Restore default BLE scanning parameters
-            if(flag.ble.scan.state != SCAN_DEFAULT)
+            // Keep high-duty-cycle BLE scan (400ms/500ms = 80%) while waiting for FiRa DHCP Offer,
+            // then automatically restore low-power default scan (100ms/500ms = 20%)!
+            if (beacon_rx_is_waiting_fira_offer())
+            {
+                if (flag.ble.scan.state != SCAN_REQUEST)
+                {
+                    scan_ble_request_init();
+                }
+            }
+            else if (flag.ble.scan.state != SCAN_DEFAULT)
             {
                 scan_ble_default_init();
             }

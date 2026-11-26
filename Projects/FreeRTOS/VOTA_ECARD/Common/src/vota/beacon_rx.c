@@ -9,6 +9,20 @@ static uint8_t beacon_rx_type = 0; // 0: Mismatch | 1: Specific Match (Target/MA
 static TickType_t s_fira_dhcp_ack_tick = 0;
 static bool       s_fira_dhcp_ack_sent = false;
 
+bool beacon_rx_is_waiting_fira_offer(void)
+{
+    if (!s_fira_dhcp_ack_sent)
+    {
+        return false;
+    }
+    if ((xTaskGetTickCount() - s_fira_dhcp_ack_tick) >= pdMS_TO_TICKS(10000U))
+    {
+        s_fira_dhcp_ack_sent = false;
+        return false;
+    }
+    return (REF_STATE == STATE_DEFAULT && STATE == STATE_DEFAULT);
+}
+
 static bool is_valid_fira_dhcp_value(uint8_t value)
 {
     uint8_t sess_idx = (uint8_t)((value >> 4) & 0x0FU);
@@ -664,7 +678,7 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
                                 /* 1) Broadcast Discover / Lease Refresh (id_des = FF..FF, value = 0xFF) */
                                 if (beacon_rx_type == 2 && value == 0xFF)
                                 {
-                                    if (abs(rssi_beacon_rev) < 68 && REF_STATE == STATE_DEFAULT && STATE == STATE_DEFAULT)
+                                    if (abs(rssi_beacon_rev) < 76 && REF_STATE == STATE_DEFAULT && STATE == STATE_DEFAULT)
                                     {
                                         TickType_t now = xTaskGetTickCount();
                                         if (!s_fira_dhcp_ack_sent ||
@@ -1148,11 +1162,28 @@ void beacon_data_parse(ble_gap_evt_adv_report_t const * p_adv_report)
 
             #elif (DEVICE == VOTA_ECARD)
 
-                if (is_valid_beacon_company_id(p_temp->company_identifier) &&
-                    is_valid_beacon_type(p_temp->device_type, p_temp->adv_data_length) &&
-                    is_valid_beacon_key(p_temp->beacon_key) &&
-                    is_valid_beacon_id_tag(p_temp->id_des, ID_TAG_FRAME) != 0 &&
-                    is_valid_beacon_crc(p_temp->minor.high_byte, p_temp->minor.low_byte))
+                bool hdr_ok = is_valid_beacon_company_id(p_temp->company_identifier) &&
+                              is_valid_beacon_type(p_temp->device_type, p_temp->adv_data_length) &&
+                              is_valid_beacon_key(p_temp->beacon_key) &&
+                              is_valid_beacon_crc(p_temp->minor.high_byte, p_temp->minor.low_byte);
+                uint8_t id_match = hdr_ok ? is_valid_beacon_id_tag(p_temp->id_des, ID_TAG_FRAME) : 0U;
+
+                /* Multi-Tag BLE Keepalive: if already in STATE_FIRA and we hear the Base sending
+                 * a valid BCN_STATE_FIRA DHCP Offer (value = [sess<<4|slot]) to a sibling Tag at
+                 * good RSSI, refresh our own BLE lease timer passively so Unicast Offers to other
+                 * Tags never starve us into BLE TIMEOUT! */
+                if (hdr_ok &&
+                    id_match == 0U &&
+                    (REF_STATE == STATE_FIRA || STATE == STATE_FIRA) &&
+                    p_temp->major.cmd_id == BEACON_CMD_STATE &&
+                    p_temp->major.cmd_pos == BCN_STATE_FIRA &&
+                    is_valid_fira_dhcp_value(p_temp->minor.low_byte) &&
+                    abs(p_adv_report->rssi) < 78)
+                {
+                    time_out_fira = 0;
+                }
+
+                if (id_match != 0U)
 
             #endif
             {

@@ -43,20 +43,20 @@ Output tạo ra sau khi build:
 & "C:\Users\Admin\.nrfutil\bin\nrfutil.exe" settings generate --family NRF52 --application "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\DWM3001CDK-VOTA_ECARD-FreeRTOS-app_only.hex" --application-version 1 --bootloader-version 1 --bl-settings-version 2 "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\settings.hex"
 
 --- 2.2. Gộp 4 file thành 1 file VOTA_ECARD_FULL.hex (chạy được trên cả CMD & PowerShell) ---
-mergehex -m "d:\QM35\qm35-sdk\Nordic-SDK-17.1.0-main\components\softdevice\s140\hex\s140_nrf52_7.2.0_softdevice.hex" "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\DWM3001CDK-VOTA_ECARD-FreeRTOS-app_only.hex" "d:\QM35\qm35-sdk\Nordic-SDK-17.1.0-main\examples\dfu\secure_bootloader\pca10100_s140_ble\ses\Output\Release\Exe\secure_bootloader_ble_s140_pca10100.hex" -o "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\temp_sd_app_bl.hex"
+mergehex -m "d:\DW3_QM33_FW\SDK_BSP\Nordic\SDK_17_1_0\components\softdevice\s140\hex\s140_nrf52_7.2.0_softdevice.hex" "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\DWM3001CDK-VOTA_ECARD-FreeRTOS-app_only.hex" "d:\DW3_QM33_FW\SDK_BSP\Nordic\SDK_17_1_0\examples\dfu\secure_bootloader\pca10100_s140_ble\ses\Output\Release\Exe\secure_bootloader_ble_s140_pca10100.hex" -o "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\temp_sd_app_bl.hex"
 
 mergehex -m "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\temp_sd_app_bl.hex" "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\settings.hex" -o "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\VOTA_ECARD_FULL.hex"
 
 ========================================================================
 3. TẠO GÓI OTA DFU (.ZIP) ĐỂ NẠP QUA BLE
 ========================================================================
-(Thay "private.key" bằng đường dẫn thực tế tới file private key khớp dfu_public_key.c)
+(Khóa ký private.pem nằm ngay trong d:\DW3_QM33_FW\SDK_BSP\Nordic\SDK_17_1_0\examples\dfu\secure_bootloader\pca10100_s140_ble\ses\private.pem)
 
 [CMD]:
-"C:\Users\Admin\.nrfutil\bin\nrfutil.exe" pkg generate --hw-version 52 --sd-req 0x0100 --application "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\DWM3001CDK-VOTA_ECARD-FreeRTOS-app_only.hex" --application-version 2 --key-file "private.key" "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\VOTA_ECARD_dfu_package.zip"
+"C:\Users\Admin\.nrfutil\bin\nrfutil.exe" pkg generate --hw-version 52 --sd-req 0x0100 --application "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\DWM3001CDK-VOTA_ECARD-FreeRTOS-app_only.hex" --application-version 2 --key-file "d:\DW3_QM33_FW\SDK_BSP\Nordic\SDK_17_1_0\examples\dfu\secure_bootloader\pca10100_s140_ble\ses\private.pem" "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\VOTA_ECARD_dfu_package.zip"
 
 [PowerShell]:
-& "C:\Users\Admin\.nrfutil\bin\nrfutil.exe" pkg generate --hw-version 52 --sd-req 0x0100 --application "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\DWM3001CDK-VOTA_ECARD-FreeRTOS-app_only.hex" --application-version 2 --key-file "private.key" "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\VOTA_ECARD_dfu_package.zip"
+& "C:\Users\Admin\.nrfutil\bin\nrfutil.exe" pkg generate --hw-version 52 --sd-req 0x0100 --application "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\DWM3001CDK-VOTA_ECARD-FreeRTOS-app_only.hex" --application-version 2 --key-file "d:\DW3_QM33_FW\SDK_BSP\Nordic\SDK_17_1_0\examples\dfu\secure_bootloader\pca10100_s140_ble\ses\private.pem" "d:\DW3_QM33_FW\BuildOutput\VOTA_ECARD\FreeRTOS\ISP3080\Release\VOTA_ECARD_dfu_package.zip"
 
 ========================================================================
 4. NẠP XUỐNG TAG BẰNG NRFJPROG (CMD & PowerShell đều chạy được)
