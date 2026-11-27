@@ -42,6 +42,7 @@ static struct fira_context fira_ctx;
 #define STR_SIZE (512)
 #define TEN_TO_6 1000000
 
+#if CONFIG_LOG
 static void fira_buf_append(struct string_measurement *buf, int *pos, const char *fmt, ...)
 {
     if (!buf || !buf->str || !pos || *pos < 0 || *pos >= (int)buf->len - 1)
@@ -58,6 +59,7 @@ static void fira_buf_append(struct string_measurement *buf, int *pos, const char
         *pos += (n < avail) ? n : (avail - 1);
     }
 }
+#endif
 
 static uint32_t session_id = 42;
 static uint32_t session_handle = 0;
@@ -633,6 +635,7 @@ static void fira_helper_ntfs_cb(enum fira_helper_cb_type cb_type, const void *co
     }
 }
 
+#if CONFIG_LOG
 static char *fira_session_info_ntf_twr_status_to_string(uint8_t status)
 {
     switch (status)
@@ -873,6 +876,12 @@ static char *fira_range_diagnostics_ntf_frame_status_to_string(uint8_t frame_sta
 
     return result;
 }
+#endif
+
+/* Set to 1 to blink board LEDs on FiRa ranging rounds for debug; 0 saves battery in VOTA_ECARD. */
+#ifndef FIRA_DEBUG_LED
+#define FIRA_DEBUG_LED 0
+#endif
 
 static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *results, void *user_data)
 {
@@ -880,8 +889,10 @@ static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *
     if (round_ok)
     {
         s_consec_rx_miss = 0;
+#if FIRA_DEBUG_LED
         bsp_board_led_invert(0);
         bsp_board_led_off(1);
+#endif
     }
     else
     {
@@ -889,6 +900,7 @@ static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *
         {
             s_consec_rx_miss++;
         }
+#if FIRA_DEBUG_LED
         /* Only light LED_ERROR (Green LED_2) after >=4 consecutive missed rounds;
          * ignore single-round sync misses (e.g. right after TDM UL-TDoA or brief hand shadow). */
         if (s_consec_rx_miss >= 4U)
@@ -896,8 +908,10 @@ static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *
             bsp_board_led_off(0);
             bsp_board_led_invert(1);
         }
+#endif
     }
     fira_vota_on_ranging_round_done(round_ok);
+#if CONFIG_LOG
     int len = 0;
     struct string_measurement *str_result = (struct string_measurement *)user_data;
     struct fira_twr_measurements *rm;
@@ -940,13 +954,15 @@ static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *
     }
     fira_buf_append(str_result, &len, "}\r\n");
     reporter_instance.print((char *)str_result->str, len);
-#if CONFIG_LOG
     SEGGER_RTT_WriteString(0, str_result->str);
+#else
+    (void)user_data;
 #endif
 }
 
 static void fira_range_diagnostics_ntf_cb(const struct fira_ranging_info *info, void *user_data)
 {
+#if CONFIG_LOG
     struct diagnostic_info *diagnostics_info = info->diagnostic;
 
     if (diagnostics_info == NULL)
@@ -1013,9 +1029,11 @@ static void fira_range_diagnostics_ntf_cb(const struct fira_ranging_info *info, 
 
     fira_buf_append(str_result, &len, "}\r\n");
     reporter_instance.print((char *)str_result->str, len);
-#if CONFIG_LOG
     SEGGER_RTT_WriteString(0, str_result->str);
     SEGGER_RTT_WriteString(0, "\r\n");
+#else
+    (void)info;
+    (void)user_data;
 #endif
 }
 
@@ -1030,6 +1048,7 @@ __attribute__((weak)) void fira_vota_on_ranging_round_done(bool ok)
 
 static void fira_session_status_ntf_cb(const struct fira_session_status_ntf_content *status, void *user_data)
 {
+#if CONFIG_LOG
     struct string_measurement *str_result = (struct string_measurement *)user_data;
     const char *fmt = "SESSION_STATUS_NTF: {state=\"%s\", reason=\"%s\"}\r\n";
     int len = 0;
@@ -1037,8 +1056,9 @@ static void fira_session_status_ntf_cb(const struct fira_session_status_ntf_cont
     len = sprintf(str_result->str, fmt, fira_session_status_ntf_state_to_string(status->state), fira_session_status_ntf_reason_code_to_string(status->reason_code));
 
     reporter_instance.print(str_result->str, len);
-#if CONFIG_LOG
     SEGGER_RTT_WriteString(0, str_result->str);
+#else
+    (void)user_data;
 #endif
     if (status->state == QUWBS_FBS_SESSION_STATE_IDLE &&
         status->reason_code == QUWBS_FBS_REASON_CODE_SESSION_STOPPED_DUE_TO_INBAND_SIGNAL)
@@ -1067,7 +1087,9 @@ static void fira_app(bool controller, void *arg)
 #if CONFIG_LOG
     SEGGER_RTT_printf(0, "[FIRA] fira_app started!\r\n");
 #endif
+#if FIRA_DEBUG_LED
     bsp_board_led_on(0);
+#endif
 }
 
 /**

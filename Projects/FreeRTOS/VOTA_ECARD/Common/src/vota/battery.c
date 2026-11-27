@@ -202,7 +202,7 @@ void batt_timer_task(uint16_t timer_int_ms)
 
         #elif (DEVICE == VOTA_ECARD)
 
-          bool batt_warning;
+          bool batt_warning = false;
 
           if(!flag.state.airplan)
           {
@@ -239,7 +239,13 @@ void batt_timer_task(uint16_t timer_int_ms)
             m_batt.percent = 100;
         }
 
-        if(hysteresis_filter(&m_batt.percent, &m_batt.percent_ref, flag.charge, m_batt.update_interval))
+        uint8_t batt_pct = m_batt.percent;
+        uint8_t batt_ref = m_batt.percent_ref;
+        bool batt_changed = hysteresis_filter(&batt_pct, &batt_ref, flag.charge, m_batt.update_interval);
+        m_batt.percent = batt_pct;
+        m_batt.percent_ref = batt_ref;
+
+        if(batt_changed)
         {
             tx_tag.Data.TAG.Battery = m_batt.percent_ref;
              

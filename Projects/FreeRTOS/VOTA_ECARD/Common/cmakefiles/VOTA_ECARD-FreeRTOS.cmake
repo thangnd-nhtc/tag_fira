@@ -19,9 +19,9 @@ set(USE_SOFTDEVICE 1)
 
 set(USE_BOARD_LIB ON)
 set(CONFIG_QM33 1)
-
+# Để không in ra log trong fira state DucThang(lead)
 if(NOT DEFINED CONFIG_LOG)
-  set(CONFIG_LOG ON)
+  set(CONFIG_LOG OFF)
 endif()
 
 # 0=NONE 1=ERROR 2=WARNING 3=INFO 4=DEBUG
@@ -108,6 +108,7 @@ include(${COMMON_PATH}/dwt_uwbdriver.cmake)
 # Include internal libraries
 add_subdirectory(ProjectDefinition)
 add_subdirectory(${PROJECT_BASE}/SDK_BSP/${MY_BSP} ${MY_BSP})
+target_compile_options(SDK PRIVATE -Wno-array-bounds)
 add_subdirectory(${PROJECT_BASE}/Src/OS/${MY_OS} ${MY_OS})
 
 add_subdirectory(${PROJECT_BASE}/Src/OSAL/Src/${MY_OS} OSAL)

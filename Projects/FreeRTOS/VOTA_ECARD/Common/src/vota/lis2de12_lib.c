@@ -305,7 +305,11 @@ void lis2_timer_task(uint16_t timer_int_ms)
                 // Return system to stationary mode
                 flag.motion = 0;
                 tx_tag.Data.TAG.Motion = flag.motion;
-                lis2_temp_read_raw(&tx_tag.Data.TAG.Custom.ETAG.Temp);
+                int16_t temp_raw = (int16_t)tx_tag.Data.TAG.Custom.ETAG.Temp;
+                if (lis2_temp_read_raw(&temp_raw))
+                {
+                    tx_tag.Data.TAG.Custom.ETAG.Temp = (uint16_t)temp_raw;
+                }
 
                 /* Re-enable Motion Interrupt: 
                    1. Clear latch by reading SRC 
