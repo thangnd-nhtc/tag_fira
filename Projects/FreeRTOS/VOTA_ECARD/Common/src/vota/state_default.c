@@ -70,11 +70,11 @@ void handle_DefaultState_Loop()
             }
 
             dwt_entersleep(DWT_DW_IDLE);
-            printf_TRILE("==> [DW_IC]: ENTER SLEEP MODE\n");
+            vota_printf("==> [DW_IC]: ENTER SLEEP MODE\n");
         }
         else
         {
-            printf_TRILE(">>> [DW_IC]: WAKE_UP FAIL\n");
+            vota_printf(">>> [DW_IC]: WAKE_UP FAIL\n");
             interval_send_tag = TIMER_SEND_TAG(timer_send_tag);
         }
     }
@@ -107,7 +107,7 @@ void handle_DefaultState_Loop()
         {
             if(!flag.ble.scan.evt && !s_sleep_logged)
             {
-                printf_TRILE("==> [nRF52]: ENTER SLEEP MODE\n");
+                vota_printf("==> [nRF52]: ENTER SLEEP MODE\n");
                 s_sleep_logged = true;
             }
         }
@@ -129,8 +129,8 @@ void handle_DefaultState_Timer()
     // Early exit: Skip periodic timer tasks to conserve energy in Power Save mode/Airplan Mode
     if((flag.state.airplan || flag.mode.eco) && !is_delaying_stop)
     {
-        if(flag.mode.eco) { printf_TRILE("\n\n------ SYSTEM PARAMETER_ECO_MODE ------"); } 
-        else              { printf_TRILE("\n\n------ SYSTEM_PARAMETER_AIRPLAN_MODE ------"); }
+        if(flag.mode.eco) { vota_printf("\n\n------ SYSTEM PARAMETER_ECO_MODE ------"); } 
+        else              { vota_printf("\n\n------ SYSTEM_PARAMETER_AIRPLAN_MODE ------"); }
 
         LED1_OFF();
         LED2_OFF();
@@ -152,10 +152,10 @@ void handle_DefaultState_Timer()
         #if (DEVICE == ONTRAK_SIGNAL_RX)
             // Return to sleep DW3000
             dwt_entersleep(DWT_DW_IDLE);
-            printf_TRILE("\n==> [DW_IC]: ENTER_SLEEP_MODE\n");
+            vota_printf("\n==> [DW_IC]: ENTER_SLEEP_MODE\n");
         #endif
 
-        printf_TRILE("----------------------------------------------\n");
+        vota_printf("----------------------------------------------\n");
 
         return;
     }
@@ -169,31 +169,31 @@ void handle_DefaultState_Timer()
         }
         else
         {
-            printf_TRILE(">>> [DW_IC]: WAKE_UP FAIL\n");
+            vota_printf(">>> [DW_IC]: WAKE_UP FAIL\n");
             return;
         }
 
     #endif
 
-    printf_TRILE("\n\n------ SYSTEM PARAMETER STATE: %s ------\n", state_beacon_name[STATE]);
+    vota_printf("\n\n------ SYSTEM PARAMETER STATE: %s ------\n", state_beacon_name[STATE]);
 
     if(!flag.state.airplan || is_delaying_stop)
     { 
-        printf_TRILE("\n>>> [SYSTEM]: ID_TAG: %-10lu | ID_MAC: ", tx_tag.Src);
+        vota_printf("\n>>> [SYSTEM]: ID_TAG: %-10lu | ID_MAC: ", tx_tag.Src);
         for (int i = 0; i < 5; i++) 
         {
-            printf_TRILE("%02X", ID_MAC_FRAME[i]);
+            vota_printf("%02X", ID_MAC_FRAME[i]);
         }
-        printf_TRILE(" | FIRMWARE_VERSION: %d", FIRMWARE_VERSION);
+        vota_printf(" | FIRMWARE_VERSION: %d", FIRMWARE_VERSION);
 
-        printf_TRILE("\n>>> [SYSTEM]: SLEEP_SET: %-7s | CHARGE_TX: %-3s     | CHARGE: %s", 
+        vota_printf("\n>>> [SYSTEM]: SLEEP_SET: %-7s | CHARGE_TX: %-3s     | CHARGE: %s", 
                      FLASH_T.SETTING.SLEEP ? "ENABLE" : "DISABLE",
                      FLASH_T.SETTING.CHARGE_TX ? "ON" : "OFF",
                      (flag.charge != 0) ? "ON" : "OFF");
 
        #if (DEVICE == VOTA_ECARD)
 
-           printf_TRILE("\n>>> [SYSTEM]: BATT: %-3d          | BATT_REAL: %-3d     | V_PIN: %.3f | HYS_INC: %lu | HYS_DEC: %lu | HYS_HEALTH: %lu\n", 
+           vota_printf("\n>>> [SYSTEM]: BATT: %-3d          | BATT_REAL: %-3d     | V_PIN: %.3f | HYS_INC: %lu | HYS_DEC: %lu | HYS_HEALTH: %lu\n", 
            tx_tag.Data.TAG.Battery, 
            m_batt.percent, 
            m_batt.v_batt, 
@@ -210,10 +210,10 @@ void handle_DefaultState_Timer()
 
         if(DBG.CONFIG_TIMER)
         {
-            printf_TRILE("\n\n>>> [TIMER] : .SEND_TAG.MOTION: %d  | .STAND:  %d     | .SL_M1:   %d | .SL_M2: %d | .SL_M3: %d", TIMER_T.SEND_TAG.MOTION , TIMER_T.SEND_TAG.STAND, TIMER_T.SEND_TAG.SLEEP_MODE_1, TIMER_T.SEND_TAG.SLEEP_MODE_2, TIMER_T.SEND_TAG.SLEEP_MODE_3);
-            printf_TRILE(  "\n>>> [TIMER] : .SLEEP.MODE_1:    %d    | .MODE_2: %d       | .MODE_3:  %d", TIMER_T.SLEEP.MODE_1, TIMER_T.SLEEP.MODE_2, TIMER_T.SLEEP.MODE_3);
-            printf_TRILE(  "\n>>> [TIMER] : .BATT.UP_DEF:     %d | .BATT.UP_HI: %d | .BATT.IN: %d    | .BATT.DE: %d", TIMER_T.BATT.UPDATE_DEFAULT, TIMER_T.BATT.UPDATE_HIGH, TIMER_T.BATT.INCREASE, TIMER_T.BATT.DECREASE);
-            printf_TRILE("\n\n>>> [TIMER] : .SLEEP_MODE:      %d    | .CNT_SLEEP: %d  | .TIMER_SEND_TAG: %d", cnt_sleep_mode, cnt_minute, timer_send_tag);
+            vota_printf("\n\n>>> [TIMER] : .SEND_TAG.MOTION: %d  | .STAND:  %d     | .SL_M1:   %d | .SL_M2: %d | .SL_M3: %d", TIMER_T.SEND_TAG.MOTION , TIMER_T.SEND_TAG.STAND, TIMER_T.SEND_TAG.SLEEP_MODE_1, TIMER_T.SEND_TAG.SLEEP_MODE_2, TIMER_T.SEND_TAG.SLEEP_MODE_3);
+            vota_printf(  "\n>>> [TIMER] : .SLEEP.MODE_1:    %d    | .MODE_2: %d       | .MODE_3:  %d", TIMER_T.SLEEP.MODE_1, TIMER_T.SLEEP.MODE_2, TIMER_T.SLEEP.MODE_3);
+            vota_printf(  "\n>>> [TIMER] : .BATT.UP_DEF:     %d | .BATT.UP_HI: %d | .BATT.IN: %d    | .BATT.DE: %d", TIMER_T.BATT.UPDATE_DEFAULT, TIMER_T.BATT.UPDATE_HIGH, TIMER_T.BATT.INCREASE, TIMER_T.BATT.DECREASE);
+            vota_printf("\n\n>>> [TIMER] : .SLEEP_MODE:      %d    | .CNT_SLEEP: %d  | .TIMER_SEND_TAG: %d", cnt_sleep_mode, cnt_minute, timer_send_tag);
         }
     }
 
@@ -275,7 +275,7 @@ void handle_DefaultState_Timer()
 
             else
             {
-                printf_TRILE("\n"); 
+                vota_printf("\n"); 
             }
 
             if(flag.state.identify)
@@ -285,11 +285,11 @@ void handle_DefaultState_Timer()
         }
         else
         {
-            printf_TRILE("\n"); 
+            vota_printf("\n"); 
         }
     } 
 
-    printf_TRILE("\n----------------------------------------------\n");
+    vota_printf("\n----------------------------------------------\n");
 
     if(!flag.motion && !flag.state.sos && !flag.state.tx && !flag.state.airplan && !flag.state.identify && timer_send_tag != 1 && FLASH_T.SETTING.SLEEP)
     {
@@ -326,6 +326,6 @@ void handle_DefaultState_Timer()
     #if (DEVICE == ONTRAK_SIGNAL_RX)
         // Return to sleep DW3000
         dwt_entersleep(DWT_DW_IDLE);
-        printf_TRILE("==> [DW_IC]: ENTER SLEEP MODE\n");
+        vota_printf("==> [DW_IC]: ENTER SLEEP MODE\n");
     #endif
 }

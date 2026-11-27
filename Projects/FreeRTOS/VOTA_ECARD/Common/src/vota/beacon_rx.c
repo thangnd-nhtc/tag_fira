@@ -5,7 +5,8 @@
 static bool beacon_rx_ack  = false;
 static uint8_t beacon_rx_type = 0; // 0: Mismatch | 1: Specific Match (Target/MAC) | 2: Broadcast Match.
 
-#define FIRA_DHCP_OFFER_WAIT_MS 2500U
+#define FIRA_DHCP_OFFER_WAIT_MS  1500U
+#define BCN_FIRA_VAL_MULTI_OFFER 0xFEU
 static TickType_t s_fira_dhcp_ack_tick = 0;
 static bool       s_fira_dhcp_ack_sent = false;
 
@@ -29,6 +30,22 @@ static bool is_valid_fira_dhcp_value(uint8_t value)
     uint8_t slot     = (uint8_t)(value & 0x0FU);
     return (sess_idx < VOTA_FIRA_MAX_SESSIONS_PROTO) &&
            (slot >= 1U) && (slot <= VOTA_FIRA_MAX_SLOTS_PER_SESS);
+}
+
+static bool decode_fira_multi_offer_byte(uint8_t packed, uint32_t *out_sid, uint16_t *out_addr, uint32_t *out_blk_ms)
+{
+    static const uint16_t s_blk_presets_ms[4] = {250U, 500U, 1000U, 200U};
+    uint8_t slot = (uint8_t)(packed & 0x0FU);
+    if (slot < 1U || slot > VOTA_FIRA_MAX_SLOTS_PER_SESS)
+    {
+        return false;
+    }
+    uint8_t sess_idx = (uint8_t)((packed >> 4) & 0x03U);
+    uint8_t preset   = (uint8_t)((packed >> 6) & 0x03U);
+    *out_sid    = VOTA_FIRA_BASE_SESSION_ID + (uint32_t)sess_idx;
+    *out_addr   = (uint16_t)slot;
+    *out_blk_ms = (uint32_t)s_blk_presets_ms[preset];
+    return true;
 }
 
 uint32_t beacon_request_time_out = 0;
@@ -140,7 +157,7 @@ static bool is_valid_beacon_crc(uint8_t received_crc, uint8_t data_byte) {
     else 
     {
         #ifdef DEBUG_BLE_REV
-            printf_TRILE("\n>>> [BEACON_FRAME] CRC_MISMATCH: EXPECTED: 0x%02X, RECEIVED: 0x%02X !!!\n", computed_crc, received_crc);
+            vota_printf("\n>>> [BEACON_FRAME] CRC_MISMATCH: EXPECTED: 0x%02X, RECEIVED: 0x%02X !!!\n", computed_crc, received_crc);
         #endif
 
         return false; 
@@ -194,7 +211,7 @@ static bool is_timer_beacon_pos_valid(uint8_t timer_idx ,uint8_t sub_timer_idx)
     if(!is_valid) 
     {
         #ifdef DEBUG_BLE_REV
-            printf_TRILE(">>> [BEACON_TIMER] ERROR_POS: INVALID SUB_TIMER_INDEX (0x%02X), %s\n", sub_timer_idx, timer_beacon_name[timer_idx]);
+            vota_printf(">>> [BEACON_TIMER] ERROR_POS: INVALID SUB_TIMER_INDEX (0x%02X), %s\n", sub_timer_idx, timer_beacon_name[timer_idx]);
         #endif
     }
 
@@ -214,7 +231,7 @@ static uint8_t is_timer_beacon_val_valid(uint8_t timer_idx, uint8_t sub_timer_id
     if(value == 0) 
     {
         #ifdef DEBUG_BLE_REV
-            printf_TRILE(">>> [BEACON_TIMER] ERROR_VAL: VALUE_TIMER CAN'T BE = %d\n", value); 
+            vota_printf(">>> [BEACON_TIMER] ERROR_VAL: VALUE_TIMER CAN'T BE = %d\n", value); 
         #endif
 
         return 0;
@@ -232,7 +249,7 @@ static uint8_t is_timer_beacon_val_valid(uint8_t timer_idx, uint8_t sub_timer_id
             else 
             { 
                 #ifdef DEBUG_BLE_REV
-                    printf_TRILE(">>> [BEACON_TIMER] ERROR_VAL: INVALID_VALUE = %d AT TIMER.%s.%s\n", value, timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx]);
+                    vota_printf(">>> [BEACON_TIMER] ERROR_VAL: INVALID_VALUE = %d AT TIMER.%s.%s\n", value, timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx]);
                 #endif
                 return 0; 
             }
@@ -240,7 +257,7 @@ static uint8_t is_timer_beacon_val_valid(uint8_t timer_idx, uint8_t sub_timer_id
             if (sub_timer_idx == BCN_TMR_ST_MOTION && *new_value > 1000) 
             { 
                 #ifdef DEBUG_BLE_REV
-                    printf_TRILE(">>> [BEACON_TIMER] ERROR_VAL: VALUE AT TIMER.%s.%s CAN'T BE = %d (MUST BE <= 1000)\n", timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx],  *new_value);
+                    vota_printf(">>> [BEACON_TIMER] ERROR_VAL: VALUE AT TIMER.%s.%s CAN'T BE = %d (MUST BE <= 1000)\n", timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx],  *new_value);
                 #endif
                 return 0; 
             }
@@ -257,7 +274,7 @@ static uint8_t is_timer_beacon_val_valid(uint8_t timer_idx, uint8_t sub_timer_id
             if (temp_send_tag[sub_timer_idx] == *new_value) 
             {
                 #ifdef DEBUG_BLE_REV
-                    printf_TRILE(">>> [BEACON_TIMER] VALUE_UNCHANGE: %d AT TIMER.%s.%s -> SKIP UPDATE\n", *new_value, timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx]);
+                    vota_printf(">>> [BEACON_TIMER] VALUE_UNCHANGE: %d AT TIMER.%s.%s -> SKIP UPDATE\n", *new_value, timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx]);
                 #endif
                 return 2;
             }
@@ -279,7 +296,7 @@ static uint8_t is_timer_beacon_val_valid(uint8_t timer_idx, uint8_t sub_timer_id
             if (temp_sleep[sub_timer_idx] == *new_value) 
             {
                 #ifdef DEBUG_BLE_REV
-                    printf_TRILE(">>> [BEACON_TIMER] VALUE_UNCHANGE: %d AT TIMER.%s.%s -> SKIP UPDATE\n", *new_value, timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx]);
+                    vota_printf(">>> [BEACON_TIMER] VALUE_UNCHANGE: %d AT TIMER.%s.%s -> SKIP UPDATE\n", *new_value, timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx]);
                 #endif
                 return 2;
             }
@@ -291,7 +308,7 @@ static uint8_t is_timer_beacon_val_valid(uint8_t timer_idx, uint8_t sub_timer_id
             //    if (temp_sleep[i] > temp_sleep[i + 1]) 
             //    {
             //        #ifdef DEBUG_BLE_REV
-            //            printf_TRILE(">>> [BEACON_TIMER] ERROR_VAL: INVALID VALUE %d AT TIMER.%s.%s\n", *new_value, timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx]);
+            //            vota_printf(">>> [BEACON_TIMER] ERROR_VAL: INVALID VALUE %d AT TIMER.%s.%s\n", *new_value, timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx]);
             //        #endif
             //        return 0; 
             //    }
@@ -319,7 +336,7 @@ static uint8_t is_timer_beacon_val_valid(uint8_t timer_idx, uint8_t sub_timer_id
             if (temp_batt[sub_timer_idx] == *new_value) 
             {
                 #ifdef DEBUG_BLE_REV
-                    printf_TRILE(">>> [BEACON_TIMER] VALUE_UNCHANGE: %d AT TIMER.%s.%s -> SKIP UPDATE\n", *new_value, timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx]);
+                    vota_printf(">>> [BEACON_TIMER] VALUE_UNCHANGE: %d AT TIMER.%s.%s -> SKIP UPDATE\n", *new_value, timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx]);
                 #endif
                 return 2;
             }
@@ -370,7 +387,7 @@ void update_timer_beacon_flash(uint8_t timer_idx, uint8_t sub_timer_idx, uint16_
     }
 
     #ifdef DEBUG_BLE_REV
-        printf_TRILE(">>> [BEACON_TIMER] UPDATE_FLASH: TIMER.%s.%s = %d\n", 
+        vota_printf(">>> [BEACON_TIMER] UPDATE_FLASH: TIMER.%s.%s = %d\n", 
                 timer_beacon_name[timer_idx], sub_timer_beacon_name[timer_idx][sub_timer_idx], new_val);
     #endif
     
@@ -483,7 +500,7 @@ static bool process_config_cmd(uint8_t cmd_pos, uint8_t value)
     // Boundary check for configuration index
     if (cmd_pos >= CONFIG_BEACON_PACKET_COUNT) 
     {
-        printf_TRILE(">>> [BEACON_CONFIG] ERROR_POS: INVALID POS 0x%02X\n", cmd_pos);
+        vota_printf(">>> [BEACON_CONFIG] ERROR_POS: INVALID POS 0x%02X\n", cmd_pos);
         return false;
     }
 
@@ -497,7 +514,7 @@ static bool process_config_cmd(uint8_t cmd_pos, uint8_t value)
         if ((value & 0x80) == 0) // Bit 7 is 0 (Fragment A)
         {
             sfd_high_bits = (value & 0x7F);
-            printf_TRILE(">>> [BEACON_CONFIG] SFDTO FRAGMENT A RECEIVED: 0x%02X\n", sfd_high_bits);
+            vota_printf(">>> [BEACON_CONFIG] SFDTO FRAGMENT A RECEIVED: 0x%02X\n", sfd_high_bits);
             return true; // Exit early, wait for Fragment B to update mask
         }
         else // Bit 7 is 1 (Fragment B)
@@ -507,7 +524,7 @@ static bool process_config_cmd(uint8_t cmd_pos, uint8_t value)
             // Reconstruct 14-bit value: (High << 7) OR Low
             full_sfdTO = (uint16_t)(sfd_high_bits << 7) | sfd_low_bits;
                       
-            printf_TRILE(">>> [BEACON_CONFIG] SFDTO RECONSTRUCTED: 0x%04X\n", full_sfdTO);
+            vota_printf(">>> [BEACON_CONFIG] SFDTO RECONSTRUCTED: 0x%04X\n", full_sfdTO);
         }
     }
     else 
@@ -515,7 +532,7 @@ static bool process_config_cmd(uint8_t cmd_pos, uint8_t value)
         if(!is_config_beacon_val_valid(cmd_pos, value))
         {
             #ifdef DEBUG_BLE_REV
-                printf_TRILE(">>> [BEACON_CONFIG] ERROR: %s INVALID VALUE = %d\n", config_beacon_name[cmd_pos], value); 
+                vota_printf(">>> [BEACON_CONFIG] ERROR: %s INVALID VALUE = %d\n", config_beacon_name[cmd_pos], value); 
             #endif
             return false;
         }
@@ -542,14 +559,14 @@ static bool process_config_cmd(uint8_t cmd_pos, uint8_t value)
         flag.flash.update      = true;
         
         #ifdef DEBUG_BLE_REV
-            printf_TRILE(">>> [BEACON_CONFIG] ALL PACKETS RECEIVED. UWB & FLASH UPDATE TRIGGERED.\n");
+            vota_printf(">>> [BEACON_CONFIG] ALL PACKETS RECEIVED. UWB & FLASH UPDATE TRIGGERED.\n");
         #endif
     }
 
     if (cmd_pos != 9)
     {
         #ifdef DEBUG_BLE_REV
-          printf_TRILE(">>> [BEACON_CONFIG] SUCCESS: %s = 0x%02X\n", config_beacon_name[cmd_pos], value);
+          vota_printf(">>> [BEACON_CONFIG] SUCCESS: %s = 0x%02X\n", config_beacon_name[cmd_pos], value);
         #endif
     }
 
@@ -571,9 +588,10 @@ static bool process_config_cmd(uint8_t cmd_pos, uint8_t value)
  */
 static bool process_state_cmd(uint8_t cmd_pos, uint8_t value) 
 {
-    bool is_fira_dhcp_val = (cmd_pos == BCN_STATE_FIRA) && is_valid_fira_dhcp_value(value);
+    bool is_fira_dhcp_val    = (cmd_pos == BCN_STATE_FIRA) && is_valid_fira_dhcp_value(value);
+    bool is_fira_multi_offer = (cmd_pos == BCN_STATE_FIRA) && (value == BCN_FIRA_VAL_MULTI_OFFER);
 
-    if (cmd_pos < BCN_STATE_COUNT && (value == 0xFF || is_fira_dhcp_val)) 
+    if (cmd_pos < BCN_STATE_COUNT && (value == 0xFF || is_fira_dhcp_val || is_fira_multi_offer)) 
     {
         if(flag.state.sos || STATE == STATE_SOS)
         {
@@ -584,7 +602,7 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
             else
             {
                 #ifdef DEBUG_BLE_REV
-                    printf_TRILE(">>> [BEACON_STATE] UNSUCCESSFULL: SOS STATE PROCESSING\n\n");
+                    vota_printf(">>> [BEACON_STATE] UNSUCCESSFULL: SOS STATE PROCESSING\n\n");
                 #endif
                 return false;
             }
@@ -603,7 +621,7 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
             else
             {
                 #ifdef DEBUG_BLE_REV
-                    printf_TRILE(">>> [BEACON_STATE] UNSUCCESSFULL: AIRPLAN STATE PROCESSING\n\n");
+                    vota_printf(">>> [BEACON_STATE] UNSUCCESSFULL: AIRPLAN STATE PROCESSING\n\n");
                 #endif
                 return false;
             }
@@ -675,8 +693,84 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
                         {
                             #if (DEVICE == VOTA_ECARD)
 
+                                /* 0) Simultaneous Dual-Tag Broadcast Offer + Discover + Keepalive (id_des = FF..FF, value = 0xFE):
+                                 *    - Slot A: id_src[0..1] = Tag_A_MAC[3..4], id_src[2] = dhcp_val_A
+                                 *    - Slot B: id_src[3..4] = Tag_B_MAC[3..4], (uint8_t)measured_rssi = dhcp_val_B */
+                                if (beacon_rx_type == 2 && value == BCN_FIRA_VAL_MULTI_OFFER)
+                                {
+                                    uint32_t sid    = 0U;
+                                    uint16_t addr   = 0U;
+                                    uint32_t blk_ms = VOTA_FIRA_BLOCK_DURATION_MS;
+                                    bool matched    = false;
+                                    uint8_t val_a   = beacon_frame_recv.id_src[2];
+                                    uint8_t val_b   = (uint8_t)beacon_frame_recv.measured_rssi;
+
+                                    if (beacon_frame_recv.id_src[0] == ID_MAC_FRAME[3] &&
+                                        beacon_frame_recv.id_src[1] == ID_MAC_FRAME[4] &&
+                                        decode_fira_multi_offer_byte(val_a, &sid, &addr, &blk_ms))
+                                    {
+                                        matched = true;
+                                    }
+                                    else if (beacon_frame_recv.id_src[3] == ID_MAC_FRAME[3] &&
+                                             beacon_frame_recv.id_src[4] == ID_MAC_FRAME[4] &&
+                                             decode_fira_multi_offer_byte(val_b, &sid, &addr, &blk_ms))
+                                    {
+                                        matched = true;
+                                    }
+
+                                    if (matched)
+                                    {
+                                        s_fira_dhcp_ack_sent = false;
+                                        beacon_rx_type = 0;
+
+                                        if (REF_STATE == STATE_DEFAULT)
+                                        {
+                                            vota_fira_set_assigned_slot_ex(sid, addr, blk_ms);
+                                            STATE = STATE_FIRA;
+                                            time_out_fira = 0;
+                                        }
+                                        else if (REF_STATE == STATE_FIRA || STATE == STATE_FIRA)
+                                        {
+                                            time_out_fira = 0;
+                                            vota_fira_set_assigned_slot_ex(sid, addr, blk_ms);
+                                        }
+                                    }
+                                    else if ((REF_STATE == STATE_FIRA || STATE == STATE_FIRA) && abs(rssi_beacon_rev) < 92)
+                                    {
+                                        /* Active IN_ZONE Tag not in Offer pair: refresh BLE lease silently! */
+                                        time_out_fira = 0;
+                                        beacon_rx_type = 0;
+                                    }
+                                    else if (abs(rssi_beacon_rev) < 76 && REF_STATE == STATE_DEFAULT && STATE == STATE_DEFAULT)
+                                    {
+                                        /* 3rd/new Tag entering zone while Multi-Offer is on air: emit clean 0xFF Discover ACK! */
+                                        TickType_t now = xTaskGetTickCount();
+                                        if (!s_fira_dhcp_ack_sent ||
+                                            (now - s_fira_dhcp_ack_tick) >= pdMS_TO_TICKS(FIRA_DHCP_OFFER_WAIT_MS))
+                                        {
+                                            static const uint8_t s_default_base_id[5] = {0x00, 0x00, 0x00, 0x00, 0x01};
+                                            memcpy(beacon_frame_recv.id_src, s_default_base_id, 5);
+                                            beacon_frame_recv.minor.low_byte  = 0xFFU;
+                                            beacon_frame_recv.minor.high_byte = calculate_crc8(0xFFU);
+                                            beacon_frame_recv.measured_rssi   = -61;
+
+                                            s_fira_dhcp_ack_tick = now;
+                                            s_fira_dhcp_ack_sent = true;
+                                            beacon_rx_type = 1;
+                                            flag.base_satelite = true;
+                                        }
+                                        else
+                                        {
+                                            beacon_rx_type = 0;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        beacon_rx_type = 0;
+                                    }
+                                }
                                 /* 1) Broadcast Discover / Lease Refresh (id_des = FF..FF, value = 0xFF) */
-                                if (beacon_rx_type == 2 && value == 0xFF)
+                                else if (beacon_rx_type == 2 && value == 0xFF)
                                 {
                                     if (abs(rssi_beacon_rev) < 76 && REF_STATE == STATE_DEFAULT && STATE == STATE_DEFAULT)
                                     {
@@ -696,9 +790,9 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
                                             beacon_rx_type = 0;
                                         }
                                     }
-                                    else if ((REF_STATE == STATE_FIRA || STATE == STATE_FIRA) && abs(rssi_beacon_rev) < 78)
+                                    else if ((REF_STATE == STATE_FIRA || STATE == STATE_FIRA) && abs(rssi_beacon_rev) < 92)
                                     {
-                                        /* Already in FiRa: refresh 10s lease silently without 1s BLE ACK stall. */
+                                        /* Already in FiRa: refresh lease silently even with hand/body BLE attenuation (-92 dBm). */
                                         time_out_fira = 0;
                                         beacon_rx_type = 0;
                                     }
@@ -710,8 +804,12 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
                                 /* 2) Unicast BLE DHCP Offer (id_des = ID_MAC_FRAME/ID_TAG_FRAME, value = [sess_idx<<4 | slot 1..8]) */
                                 else if (beacon_rx_type == 1 && is_fira_dhcp_val)
                                 {
-                                    uint32_t sid  = VOTA_FIRA_BASE_SESSION_ID + (uint32_t)((value >> 4) & 0x0FU);
-                                    uint16_t addr = (uint16_t)(value & 0x0FU);
+                                    uint32_t sid      = VOTA_FIRA_BASE_SESSION_ID + (uint32_t)((value >> 4) & 0x0FU);
+                                    uint16_t addr     = (uint16_t)(value & 0x0FU);
+                                    uint8_t  blk_code = (uint8_t)beacon_frame_recv.measured_rssi;
+                                    uint32_t blk_ms   = (blk_code >= 4U && blk_code <= 120U)
+                                                        ? ((uint32_t)blk_code * 25U)
+                                                        : VOTA_FIRA_BLOCK_DURATION_MS;
 
                                     s_fira_dhcp_ack_sent = false;
                                     /* Jump into STATE_FIRA immediately without 1s Offer ACK stall;
@@ -720,14 +818,14 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
 
                                     if (REF_STATE == STATE_DEFAULT)
                                     {
-                                        vota_fira_set_assigned_slot(sid, addr);
+                                        vota_fira_set_assigned_slot_ex(sid, addr, blk_ms);
                                         STATE = STATE_FIRA;
                                         time_out_fira = 0;
                                     }
                                     else if (REF_STATE == STATE_FIRA || STATE == STATE_FIRA)
                                     {
                                         time_out_fira = 0;
-                                        vota_fira_set_assigned_slot(sid, addr);
+                                        vota_fira_set_assigned_slot_ex(sid, addr, blk_ms);
                                     }
                                 }
                                 /* 3) Unicast legacy direct start (value = 0xFF -> Session 42, slot 1) */
@@ -788,7 +886,7 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
         }
 
         #ifdef DEBUG_BLE_REV
-            printf_TRILE(">>> [BEACON_STATE] SUCCESSFULL: %s (POS: 0x%02X), Value: %u\n\n", 
+            vota_printf(">>> [BEACON_STATE] SUCCESSFULL: %s (POS: 0x%02X), Value: %u\n\n", 
                     state_beacon_name[cmd_pos], cmd_pos, value);
         #endif
 
@@ -797,7 +895,7 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
     else 
     {
         #ifdef DEBUG_BLE_REV
-            printf_TRILE(">>> [BEACON_STATE] ERROR_POS: INVALID POS %d\n", cmd_pos);
+            vota_printf(">>> [BEACON_STATE] ERROR_POS: INVALID POS %d\n", cmd_pos);
         #endif
         return false;
     }
@@ -823,13 +921,13 @@ static bool process_id_cmd(uint8_t cmd_pos, uint8_t value)
     if (cmd_pos < 0x01 || cmd_pos > 0x05) 
     { 
         #ifdef DEBUG_BLE_REV
-            printf_TRILE(">>> [BEACON_ID] ERROR_POS: INVALID POS %d\n", cmd_pos);
+            vota_printf(">>> [BEACON_ID] ERROR_POS: INVALID POS %d\n", cmd_pos);
         #endif
         return false; 
     }
 
     #ifdef DEBUG_BLE_REV
-        printf_TRILE(">>> [BEACON_ID] SUCCESSFULL: POS: 0x%02X, Value: %u\n\n", cmd_pos, value);
+        vota_printf(">>> [BEACON_ID] SUCCESSFULL: POS: 0x%02X, Value: %u\n\n", cmd_pos, value);
     #endif
 
     id_beacon_buffer[cmd_pos - 1] = value;
@@ -880,7 +978,7 @@ static bool process_request_cmd(uint8_t cmd_pos, uint8_t value)
     if(value != 0xFF) 
     { 
         #ifdef DEBUG_BLE_REV
-            printf_TRILE(">>> [BEACON_REQUEST]: ERROR_VAL: INVALID_VALUE = 0x%02X (EXPECTED 0xFF)\n", value);
+            vota_printf(">>> [BEACON_REQUEST]: ERROR_VAL: INVALID_VALUE = 0x%02X (EXPECTED 0xFF)\n", value);
         #endif
         return false; 
     }
@@ -901,7 +999,7 @@ static bool process_request_cmd(uint8_t cmd_pos, uint8_t value)
         default:
         {
             #ifdef DEBUG_BLE_REV
-                printf_TRILE(">>> [BEACON_REQUEST]: ERROR: INVALID POSITION 0x%02X\n", cmd_pos);
+                vota_printf(">>> [BEACON_REQUEST]: ERROR: INVALID POSITION 0x%02X\n", cmd_pos);
             #endif
             return false;
         }
@@ -910,7 +1008,7 @@ static bool process_request_cmd(uint8_t cmd_pos, uint8_t value)
     flag.ble.request.config_frame = true;
 
     #ifdef DEBUG_BLE_REV
-        printf_TRILE(">>> [BEACON_REQUEST]: SUCCESSFULL: 0x%02X\n\n", cmd_pos);
+        vota_printf(">>> [BEACON_REQUEST]: SUCCESSFULL: 0x%02X\n\n", cmd_pos);
     #endif
     return true;
 }
@@ -935,7 +1033,7 @@ static bool process_setting_cmd(uint8_t cmd_pos, uint8_t value)
                     FLASH_T.SETTING.CHARGE_TX = true;
                     flag.flash.update = true;
                 }
-                printf_TRILE(">>> [BEACON_SETTING]: SUCCESSFULL: ENABLE TX WHEN CHARGE\n\n");
+                vota_printf(">>> [BEACON_SETTING]: SUCCESSFULL: ENABLE TX WHEN CHARGE\n\n");
                 return true;
             }
             else if(value == 0x00)
@@ -945,12 +1043,12 @@ static bool process_setting_cmd(uint8_t cmd_pos, uint8_t value)
                     FLASH_T.SETTING.CHARGE_TX = false;
                     flag.flash.update = true;
                 }
-                printf_TRILE(">>> [BEACON_SETTING]: SUCCESSFULL: DISABLE TX WHEN CHARGE\n\n");
+                vota_printf(">>> [BEACON_SETTING]: SUCCESSFULL: DISABLE TX WHEN CHARGE\n\n");
                 return true;
             }
             else 
             {
-                printf_TRILE(">>> [BEACON_SETTING]: ERROR_VAL: INVALID_VALUE = 0x%02X (EXPECTED 0xFF OR 0x00)\n", value);
+                vota_printf(">>> [BEACON_SETTING]: ERROR_VAL: INVALID_VALUE = 0x%02X (EXPECTED 0xFF OR 0x00)\n", value);
                 return false;
             }
             break;
@@ -961,7 +1059,7 @@ static bool process_setting_cmd(uint8_t cmd_pos, uint8_t value)
             if(value == 0xFF && !flag.state.airplan)
             {
                 #ifdef DEBUG_BLE_REV
-                    printf_TRILE(">>> [BEACON_SETTING]: SUCCESSFULL: ENTERING OTA MODE...\n");
+                    vota_printf(">>> [BEACON_SETTING]: SUCCESSFULL: ENTERING OTA MODE...\n");
                 #endif
 
                 flag.ble.ota = true;
@@ -973,11 +1071,11 @@ static bool process_setting_cmd(uint8_t cmd_pos, uint8_t value)
                 #ifdef DEBUG_BLE_REV
                     if(flag.state.airplan)
                     {
-                        printf_TRILE(">>> [BEACON_SETTING]: AIRPLAN_MODE: CANT'T_OTA\n");
+                        vota_printf(">>> [BEACON_SETTING]: AIRPLAN_MODE: CANT'T_OTA\n");
                     }
                     else
                     {
-                        printf_TRILE(">>> [BEACON_SETTING]: ERROR_VAL: INVALID_OTA_KEY 0x%02X\n", value);
+                        vota_printf(">>> [BEACON_SETTING]: ERROR_VAL: INVALID_OTA_KEY 0x%02X\n", value);
                     }
                 #endif
 
@@ -991,7 +1089,7 @@ static bool process_setting_cmd(uint8_t cmd_pos, uint8_t value)
             if(value == 0xFF)
             {
                 #ifdef DEBUG_BLE_REV
-                    printf_TRILE(">>> [BEACON_SETTING]: SUCCESSFULL: RETURN TO SYSTEM_DEFAULT_CONFIG...\n");
+                    vota_printf(">>> [BEACON_SETTING]: SUCCESSFULL: RETURN TO SYSTEM_DEFAULT_CONFIG...\n");
                 #endif
 
                 flag.ble.sys_config_default = true;
@@ -1001,7 +1099,7 @@ static bool process_setting_cmd(uint8_t cmd_pos, uint8_t value)
             else
             {
                 #ifdef DEBUG_BLE_REV
-                    printf_TRILE(">>> [BEACON_SETTING]: ERROR_VAL: INVALID_SYSTEM_DEFAULT_CONFIG_KEY 0x%02X\n", value);
+                    vota_printf(">>> [BEACON_SETTING]: ERROR_VAL: INVALID_SYSTEM_DEFAULT_CONFIG_KEY 0x%02X\n", value);
                 #endif
 
                 return false;
@@ -1018,7 +1116,7 @@ static bool process_setting_cmd(uint8_t cmd_pos, uint8_t value)
                     FLASH_T.SETTING.SLEEP = true;
                     flag.flash.update     = true;
                 }
-                printf_TRILE(">>> [BEACON_SETTING]: SUCCESSFULL: ENABLE_SLEEP_MODE\n\n");
+                vota_printf(">>> [BEACON_SETTING]: SUCCESSFULL: ENABLE_SLEEP_MODE\n\n");
                 return true;
             }
             else if(value == 0x00)
@@ -1028,12 +1126,12 @@ static bool process_setting_cmd(uint8_t cmd_pos, uint8_t value)
                     FLASH_T.SETTING.SLEEP = false;
                     flag.flash.update     = true;
                 }
-                printf_TRILE(">>> [BEACON_SETTING]: SUCCESSFULL: DISABLE_SLEEP_MODE\n\n");
+                vota_printf(">>> [BEACON_SETTING]: SUCCESSFULL: DISABLE_SLEEP_MODE\n\n");
                 return true;
             }
             else 
             {
-                printf_TRILE(">>> [BEACON_SETTING]: ERROR_VAL: INVALID_VALUE = 0x%02X (EXPECTED 0xFF OR 0x00)\n", value);
+                vota_printf(">>> [BEACON_SETTING]: ERROR_VAL: INVALID_VALUE = 0x%02X (EXPECTED 0xFF OR 0x00)\n", value);
                 return false;
             }
             break;
@@ -1042,7 +1140,7 @@ static bool process_setting_cmd(uint8_t cmd_pos, uint8_t value)
         default:
         {
             #ifdef DEBUG_BLE_REV
-                printf_TRILE(">>> [BEACON_SETTING]: ERROR: INVALID POSITION 0x%02X\n", cmd_pos);
+                vota_printf(">>> [BEACON_SETTING]: ERROR: INVALID POSITION 0x%02X\n", cmd_pos);
             #endif
 
             return false;
@@ -1103,19 +1201,19 @@ static bool handle_beacon_frame(uint8_t cmd_id, uint8_t cmd_pos, uint8_t value)
         if(is_sos)
         {
             #ifdef DEBUG_BLE_REV
-                printf_TRILE(">>> [BEACON_FRAME] UNSUCCESSFULL: SOS_STATE_PROCESSING\n\n");
+                vota_printf(">>> [BEACON_FRAME] UNSUCCESSFULL: SOS_STATE_PROCESSING\n\n");
             #endif    
         }
         else if(flag.mode.eco)
         {
             #ifdef DEBUG_BLE_REV
-                printf_TRILE(">>> [BEACON_FRAME] UNSUCCESSFULL: SYSTEM_IN_ECO_MODE\n\n");
+                vota_printf(">>> [BEACON_FRAME] UNSUCCESSFULL: SYSTEM_IN_ECO_MODE\n\n");
             #endif    
         }
         else
         {
             #ifdef DEBUG_BLE_REV
-                printf_TRILE(">>> [BEACON_FRAME] UNKNOWN ID 0x%02X IGNORED.\n", cmd_id);
+                vota_printf(">>> [BEACON_FRAME] UNKNOWN ID 0x%02X IGNORED.\n", cmd_id);
             #endif
         }
 
@@ -1178,7 +1276,7 @@ void beacon_data_parse(ble_gap_evt_adv_report_t const * p_adv_report)
                     p_temp->major.cmd_id == BEACON_CMD_STATE &&
                     p_temp->major.cmd_pos == BCN_STATE_FIRA &&
                     is_valid_fira_dhcp_value(p_temp->minor.low_byte) &&
-                    abs(p_adv_report->rssi) < 78)
+                    abs(p_adv_report->rssi) < 92)
                 {
                     time_out_fira = 0;
                 }
@@ -1210,7 +1308,7 @@ void beacon_data_parse(ble_gap_evt_adv_report_t const * p_adv_report)
                                 beacon_tx_send_fragment_b = true;
 
                                 #ifdef DEBUG_BLE_SEND
-                                    printf_TRILE(">>> [BEACON_TX]: CONFIRMED: FRAME MATCHED. INCREMENTING INDEX TO %dB\n\n", beacon_tx_index);
+                                    vota_printf(">>> [BEACON_TX]: CONFIRMED: FRAME MATCHED. INCREMENTING INDEX TO %dB\n\n", beacon_tx_index);
                                 #endif
                             }
                             else 
@@ -1227,7 +1325,7 @@ void beacon_data_parse(ble_gap_evt_adv_report_t const * p_adv_report)
                             beacon_request_time_out = 0;
                             
                             #ifdef DEBUG_BLE_SEND
-                                printf_TRILE(">>> [BEACON_TX]: CONFIRMED: FRAME MATCHED. INCREMENTING INDEX TO %d\n\n", beacon_tx_index);
+                                vota_printf(">>> [BEACON_TX]: CONFIRMED: FRAME MATCHED. INCREMENTING INDEX TO %d\n\n", beacon_tx_index);
                             #endif
                         }
                     }
@@ -1237,7 +1335,7 @@ void beacon_data_parse(ble_gap_evt_adv_report_t const * p_adv_report)
                         beacon_rx_ack = false;
 
                         #ifdef DEBUG_BLE_SEND
-                            printf_TRILE(">>> [BEACON_TX]: WARNING: FRAME MISMATCH. RETRYING OR WAITING FOR SYNC...\n\n");
+                            vota_printf(">>> [BEACON_TX]: WARNING: FRAME MISMATCH. RETRYING OR WAITING FOR SYNC...\n\n");
                         #endif
                     }
                 }

@@ -1,4 +1,4 @@
-#include "define_TRILE.h" 
+#include "tag_config.h" 
 
 #include "uart.h"
 
@@ -60,23 +60,23 @@ uint16_t uart_rx_index     = 0;
                 {
                     if(DBG.OS)
                     {
-                        printf_TRILE(">>> [UWB_BUFF]: ");
+                        vota_printf(">>> [UWB_BUFF]: ");
                         for (int j = 0; j < NUM_ID_BUFF; j++)
                         {
                             if (id_tag_os[j] != 0)
                             {
                                 if (id_tag_os[j] == incoming_tag_id)
                                 {
-                                    printf_TRILE("{%u} ", id_tag_os[j]);
+                                    vota_printf("{%u} ", id_tag_os[j]);
                                 }
                                 else
                                 {
-                                    printf_TRILE("%u ", id_tag_os[j]);
+                                    vota_printf("%u ", id_tag_os[j]);
                                 }
                             }
                         }
 
-                        printf_TRILE("\n");
+                        vota_printf("\n");
                     }
 
                     return true; // ID matches an entry in the array -> Accept
@@ -377,12 +377,12 @@ void uart_event_handle(app_uart_evt_t * p_event)
             break;
 
         case APP_UART_COMMUNICATION_ERROR:
-            // printf_TRILE("\n>>> APP_UART_COMMUNICATION_ERROR <<<\n");
+            // vota_printf("\n>>> APP_UART_COMMUNICATION_ERROR <<<\n");
             app_uart_flush();
             break;
 
         case APP_UART_FIFO_ERROR:
-            // printf_TRILE("\n>>> APP_UART_FIFO_ERROR <<<\n");
+            // vota_printf("\n>>> APP_UART_FIFO_ERROR <<<\n");
             app_uart_flush();
             break;
 
@@ -423,12 +423,12 @@ ret_code_t uart_init(void)
                            uart_event_handle, APP_IRQ_PRIORITY_LOWEST, err);
 
         if (err != NRF_SUCCESS) {
-          printf_TRILE("\n>>> [UART]: COMMUNICATION_ERROR <<<\n");
+          vota_printf("\n>>> [UART]: COMMUNICATION_ERROR <<<\n");
           return err;
         }
 
         flag.uart.start = true;
-        printf_TRILE("\n>>> [UART]: INIT SUCCESSFULL <<<\n");
+        vota_printf("\n>>> [UART]: INIT SUCCESSFULL <<<\n");
         return err;
     }
 
@@ -451,12 +451,12 @@ ret_code_t uart_deinit(void)
 
         if (err != NRF_SUCCESS)
         {
-            printf_TRILE("\n>>> [UART]: DEINIT ERROR = %lu <<<\n", (unsigned long)err);
+            vota_printf("\n>>> [UART]: DEINIT ERROR = %lu <<<\n", (unsigned long)err);
             return err;
         }
 
         flag.uart.start = false;
-        printf_TRILE("\n>>> [UART]: DEINIT SUCCESSFUL <<<\n");
+        vota_printf("\n>>> [UART]: DEINIT SUCCESSFUL <<<\n");
         return err;
     }
 

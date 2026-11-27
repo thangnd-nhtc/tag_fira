@@ -23,7 +23,7 @@ static void uwb_config_init_internal(bool enter_sleep)
             dw_ready = true;
             break;
         }
-        printf_TRILE(">>> [DW_IC] WAKEUP ERROR (%d) <<<\n", retry + 1);
+        vota_printf(">>> [DW_IC] WAKEUP ERROR (%d) <<<\n", retry + 1);
         if (retry == 2)
         {
             reset_DWIC();
@@ -37,21 +37,21 @@ static void uwb_config_init_internal(bool enter_sleep)
     }
     if (!dw_ready)
     {
-        printf_TRILE(">>> [DW_IC] WAKEUP ABORT <<<\n");
+        vota_printf(">>> [DW_IC] WAKEUP ABORT <<<\n");
         return;
     }
 
-    printf_TRILE(">>> [DW_IC] WAKEUP SUCCESSFUL <<<\n");
+    vota_printf(">>> [DW_IC] WAKEUP SUCCESSFUL <<<\n");
 
     dwt_map_config(&UWB_CONFIG_T, &UWB_CONFIG_HEX_T, HEX_TO_CONFIG);
     //debug_print_config(&UWB_CONFIG_T);
 
     /* Init DW IC */
-    TRILE_CHECK_ERROR(dwt_initialise(DWT_DW_INIT), "[DW_IC] INIT", DEBUG_ON, NEWLINE);
+    VOTA_CHECK_ERROR(dwt_initialise(DWT_DW_INIT), "[DW_IC] INIT", DEBUG_ON, NEWLINE);
 
     /* Configure DW IC. See NOTE 10 below. */
     /* if the dwt_configure returns DWT_ERROR either the PLL or RX calibration has failed the host should reset the device */
-    TRILE_CHECK_ERROR(dwt_configure(&UWB_CONFIG_T), "[DW_IC] CONFIG", 1, 0);
+    VOTA_CHECK_ERROR(dwt_configure(&UWB_CONFIG_T), "[DW_IC] CONFIG", 1, 0);
 
     #if (DEVICE == ONTRAK_SIGNAL_RX)
         dwt_configureframefilter(DWT_FF_DISABLE, DWT_FF_DISABLE);
@@ -126,7 +126,7 @@ void uwb_config_update()
             // Apply the main UWB configuration (Channel, PRF, Preamble, etc.)
             if (dwt_configure(&UWB_CONFIG_T) != DWT_SUCCESS)
             {
-                printf_TRILE(">>> [DW_IC]: RE-CONFIG FAILED! CONFIG DEFAULT RESET...\n");
+                vota_printf(">>> [DW_IC]: RE-CONFIG FAILED! CONFIG DEFAULT RESET...\n");
 
                 // Recovery mechanism: Reset hardware and re-initialize with defaults
                 reset_DWIC();
@@ -155,7 +155,7 @@ void uwb_config_update()
                 dwt_entersleep(DWT_DW_IDLE);
             #endif
 
-            printf_TRILE(">>> [DW_IC]: CONFIG UPDATED SUCCESSFULLY <<<\n");
+            vota_printf(">>> [DW_IC]: CONFIG UPDATED SUCCESSFULLY <<<\n");
         }
     }
 }

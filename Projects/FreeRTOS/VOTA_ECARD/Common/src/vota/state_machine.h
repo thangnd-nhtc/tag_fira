@@ -48,7 +48,7 @@ void default_state_clear_pending_tx(void);
 //***********************************
 
 extern volatile uint16_t time_out_twr;
-extern volatile uint16_t time_out_fira;
+extern volatile uint32_t time_out_fira;
 
 #define DELAY_STOP_UWB_MS 5000
 
@@ -77,6 +77,8 @@ void fira_state_reset_retries(void);
 #define VOTA_FIRA_BLOCK_DURATION_MS  1000U
 
 void vota_fira_set_assigned_slot(uint32_t session_id, uint16_t short_addr);
+void vota_fira_set_assigned_slot_ex(uint32_t session_id, uint16_t short_addr, uint32_t block_duration_ms);
+uint32_t vota_fira_get_block_duration_ms(void);
 bool vota_fira_needs_reconfig(void);
 void vota_fira_restart_with_new_slot(void);
 

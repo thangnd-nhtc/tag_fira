@@ -8,7 +8,7 @@
 #include "nrf_drv_gpiote.h"
 
 #include "sys_flags.h"     // Used flag
-#include "sys_debug.h"     // Used TRILE_CHECK_ERROR
+#include "sys_debug.h"     // Used VOTA_CHECK_ERROR
 #include "timer_millis.h"  // Used wakeup_timer_set(TIMER_SET); wakeup_timer_set(TIMER_INT_POWER_SAVE);
 #include "state_machine.h" // Handle SOS_STATE, AIRPLAN_STATE
 

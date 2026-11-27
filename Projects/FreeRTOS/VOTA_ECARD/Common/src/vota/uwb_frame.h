@@ -8,7 +8,7 @@
 #include <deca_spi.h>
 #include <deca_device_api.h>
 
-#include "define_TRILE.h"
+#include "tag_config.h"
 
 typedef struct
 {

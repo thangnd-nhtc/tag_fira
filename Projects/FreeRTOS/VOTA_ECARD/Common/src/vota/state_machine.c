@@ -21,7 +21,7 @@ static void handle_ack_loop()
     if(packet_ble_ack == 0)
     {
         #ifdef DEBUG_BLE_SEND
-            printf_TRILE("\n\n=================== START SEND ACK_BLE ===================\n");
+            vota_printf("\n\n=================== START SEND ACK_BLE ===================\n");
         #endif
 
         // Disable BLE scanning to prioritize ACK transmission
@@ -29,7 +29,7 @@ static void handle_ack_loop()
 
         // Set the wakeup timer to the specific ACK interval
         wakeup_timer_set(TIMER_INT.ACK_BLE);
-        printf_TRILE("\n");
+        vota_printf("\n");
 
         // Increment counter to signify the process has started
         packet_ble_ack += TIMER_INT.REF;
@@ -40,9 +40,8 @@ static void handle_ack_loop()
         wakeup_timer_set(TIMER_INT.ACK_BLE);
     }
 
-    // Case 1: Check if the total duration (300ms) has elapsed
-    // Calculation: (Total target time / Timer interval) = Number of cycles
-    uint16_t ack_target_ms = beacon_rx_is_waiting_fira_offer() ? 450U : 1000U;
+    // Case 1: Check if the total ACK duration has elapsed (150ms = 15x 3-ch bursts for fast FiRa DHCP!)
+    uint16_t ack_target_ms = beacon_rx_is_waiting_fira_offer() ? 150U : 1000U;
     if(packet_ble_ack >= ack_target_ms)
     {
         // Reset the ACK packet counter for the next session
@@ -64,7 +63,7 @@ static void handle_ack_loop()
         wakeup_timer_set(TIMER_INT.DEFAULT);
 
         #ifdef DEBUG_BLE_SEND
-            printf_TRILE("===================== STOP SEND ACK_BLE ====================\n");
+            vota_printf("===================== STOP SEND ACK_BLE ====================\n");
         #endif
 
         // Update system flags to exit ACK state and trigger a timer update
@@ -73,7 +72,7 @@ static void handle_ack_loop()
         if(flag.ble.ota)
         {
             #ifdef DEBUG_BLE_REV
-                printf_TRILE("\n\n>>> [BEACON_OTA]: PREPARING TO ENTER BOOTLOADER (DFU)...\n");
+                vota_printf("\n\n>>> [BEACON_OTA]: PREPARING TO ENTER BOOTLOADER (DFU)...\n");
             #endif
 
             // 1. Terminate ongoing BLE activities to prevent radio conflicts during reset
@@ -81,10 +80,10 @@ static void handle_ack_loop()
 
             // 2. Set the DFU magic flag in the General Purpose Retention Register (GPREGRET).
             // The Bootloader will check this value upon reboot to decide whether to stay in DFU mode.
-            TRILE_CHECK_ERROR(sd_power_gpregret_set(0, GPREGRET_DFU_MAGIC), "[BEACON_OTA]: SD_POWER_GPREGRET_SET", 1, 1);
+            VOTA_CHECK_ERROR(sd_power_gpregret_set(0, GPREGRET_DFU_MAGIC), "[BEACON_OTA]: SD_POWER_GPREGRET_SET", 1, 1);
 
             #ifdef DEBUG_BLE_REV
-                printf_TRILE("\n>>> [BEACON_OTA]: SYSTEM_RESET_NOW!");
+                vota_printf("\n>>> [BEACON_OTA]: SYSTEM_RESET_NOW!");
                 nrf_delay_ms(100); // Small delay to allow log flushing before reset
             #endif
 
@@ -115,7 +114,7 @@ static void handle_ack_timer()
     beacon_tx_frame_ack();
 
     //#if DEBUG_BLE_SEND
-        printf_TRILE(">>> [TIMER] INTERRUPT: BLE ACK %d\n", packet_ble_ack); 
+        vota_printf(">>> [TIMER] INTERRUPT: BLE ACK %d\n", packet_ble_ack); 
     //#endif
 }
 
@@ -152,12 +151,12 @@ static void update_State_Loop()
         {
             LED1_ON();LED2_ON(); nrf_delay_ms(2000); LED1_OFF(); LED2_OFF();
 
-            printf_TRILE("\n\n========== OUT AIRPLAN MODE ==========\n");
+            vota_printf("\n\n========== OUT AIRPLAN MODE ==========\n");
 
             flag.charge = 0;
             flag.state.airplan  = false;
 
-            printf_TRILE(   "==================================\n");
+            vota_printf(   "==================================\n");
         }
 
         // Exit sequence for SOS: Reset button status and turn off LED
@@ -190,7 +189,7 @@ static void update_State_Loop()
 
                 #if (DEVICE == ONTRAK_SIGNAL_RX)
 
-                  printf_TRILE("\n\n========== ENTER TX MODE ==========\n\n");
+                  vota_printf("\n\n========== ENTER TX MODE ==========\n\n");
                   LED2_OFF();
                   ble_scan_control(1);
 
@@ -277,7 +276,7 @@ static void update_State_Loop()
 
                 case STATE_RX:    
                 {  
-                    printf_TRILE("\n\n========== ENTER RX MODE ==========\n\n");
+                    vota_printf("\n\n========== ENTER RX MODE ==========\n\n");
                     LED1_OFF();
                     LED2_ON();
 
@@ -294,7 +293,7 @@ static void update_State_Loop()
 
                 case STATE_TWR_INI:    
                 {
-                    printf_TRILE("\n\n========== ENTER TWR_INI MODE ==========\n\n");
+                    vota_printf("\n\n========== ENTER TWR_INI MODE ==========\n\n");
                     LED1_ON();
                     LED2_ON();
 
@@ -401,15 +400,15 @@ void handle_State_Loop()
             {
                 if(REF_STATE == STATE_ECO)
                 {
-                    printf_TRILE("\n\n====================================\n");
-                    printf_TRILE(  "\n========== ENTER ECO MODE ==========");
-                    printf_TRILE("\n\n====================================\n");                  
+                    vota_printf("\n\n====================================\n");
+                    vota_printf(  "\n========== ENTER ECO MODE ==========");
+                    vota_printf("\n\n====================================\n");                  
                 }
                 else
                 {
-                    printf_TRILE("\n\n========================================\n");
-                    printf_TRILE(  "\n========== ENTER AIRPLAN MODE ==========");
-                    printf_TRILE("\n\n========================================\n");
+                    vota_printf("\n\n========================================\n");
+                    vota_printf(  "\n========== ENTER AIRPLAN MODE ==========");
+                    vota_printf("\n\n========================================\n");
                 }
 
                 wakeup_timer_set(TIMER_INT.POWER_SAVE);
@@ -508,7 +507,7 @@ void handle_State_Timer()
         // Check if the request has timed out (Threshold: 30,000ms / Interval)
         if(beacon_request_time_out >= 15000/TIMER_INT.REF) 
         { 
-            printf_TRILE("\n\n===================== [BEACON_REQUEST]: TIME_OUT_WAIT_ACK =====================");
+            vota_printf("\n\n===================== [BEACON_REQUEST]: TIME_OUT_WAIT_ACK =====================");
 
             // Reset counter and clear the pending command to return to IDLE
             beacon_request_time_out = 0; 

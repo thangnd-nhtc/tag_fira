@@ -1,4 +1,4 @@
-#include "define_TRILE.h"
+#include "tag_config.h"
 
 #if (DEVICE == VOTA_ECARD)
 

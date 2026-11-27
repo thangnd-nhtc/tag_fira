@@ -9,10 +9,10 @@
 #include <stdarg.h>
 
 #include "uwb_types.h"
-#include "define_TRILE.h"
+#include "tag_config.h"
 #include "beacon_frame.h"
 
-#define PRINTF_BUFFER_SIZE_TRILE 128
+#define VOTA_PRINTF_BUFFER_SIZE 128
 
 #define DEBUG_ON  1
 #define DEBUG_OFF 0
@@ -20,7 +20,7 @@
 #define NEWLINE      1
 #define NEWLINE_NONE 0
 
-#define DEBUG_TRILE_LOG   1 // 0: Disable | 1: Enable
+#define VOTA_DEBUG_LOG   1 // 0: Disable | 1: Enable
 #define DEBUG_BLE_REV     0 // 0: Disable | 1: Enable
 
 #if (DEVICE == VOTA_ECARD)
@@ -34,13 +34,13 @@
 
 #endif
 
-#if (DEBUG_TRILE_LOG)
-    #define MODULE_LOG(flag, ...) do { if (flag) printf_TRILE(__VA_ARGS__); } while (0)
+#if (VOTA_DEBUG_LOG)
+    #define MODULE_LOG(flag, ...) do { if (flag) vota_printf(__VA_ARGS__); } while (0)
 #else
     #define MODULE_LOG(flag, ...) do { (void)(flag); } while (0)
 #endif
 
-#define TRILE_CHECK_ERROR(func_call, action_name, debug_flag, add_newline) \
+#define VOTA_CHECK_ERROR(func_call, action_name, debug_flag, add_newline) \
     do { \
         ret_code_t _err; \
         /* Execute the function and check error code directly in the loop condition */ \
@@ -49,7 +49,7 @@
             /* Handle critical state requiring a reset */ \
             if (_err == NRF_ERROR_INVALID_STATE) \
             { \
-                SEGGER_RTT_printf(0, "[TRILE_ERR] %s INVALID_STATE -> RESET\r\n", action_name); \
+                SEGGER_RTT_printf(0, "[VOTA_ERR] %s INVALID_STATE -> RESET\r\n", action_name); \
                 MODULE_LOG(debug_flag, "%s>>> %s INVALID STATE -> RESETTING SYSTEM <<<\n", (add_newline) ? "\n" : "", action_name); \
                 sd_nvic_SystemReset(); \
             } \
@@ -86,10 +86,10 @@ typedef struct
 
 extern system_debug_t DBG;
 
-#if (DEBUG_TRILE_LOG)
-int printf_TRILE(const char *fmt,...);
+#if (VOTA_DEBUG_LOG)
+int vota_printf(const char *fmt,...);
 #else
-#define printf_TRILE(...) ((int)0)
+#define vota_printf(...) ((int)0)
 #endif
 
 void debug_RTT_RX();

@@ -120,7 +120,7 @@ static void lis2_interrupt_config(void)
     lis2_config.pull = NRF_GPIO_PIN_NOPULL; 
 
     // Initialize the input event for the lis2 pin
-    TRILE_CHECK_ERROR(nrf_drv_gpiote_in_init(LIS2_INT1_PIN, &lis2_config, lis2_event_handler), "[LISDE12]: INTERRUPT CONFIG", 1, 1);
+    VOTA_CHECK_ERROR(nrf_drv_gpiote_in_init(LIS2_INT1_PIN, &lis2_config, lis2_event_handler), "[LISDE12]: INTERRUPT CONFIG", 1, 1);
 
     // Enable the interrupt event
     nrf_drv_gpiote_in_event_enable(LIS2_INT1_PIN, true);
@@ -156,7 +156,7 @@ void lis2_init(void)
     };
 
     /* Initialize TWI master and enable the peripheral */
-    TRILE_CHECK_ERROR(nrf_drv_twi_init(&m_twi, &twi_cfg, NULL, NULL), "[LISDE12] TWI_INIT", 1, 1);
+    VOTA_CHECK_ERROR(nrf_drv_twi_init(&m_twi, &twi_cfg, NULL, NULL), "[LISDE12] TWI_INIT", 1, 1);
     nrf_drv_twi_enable(&m_twi);
 
     nrf_delay_ms(10);
@@ -167,11 +167,11 @@ void lis2_init(void)
     i2c_read(REG_WHO_AM_I, &id);
 
     while (id != WHO_AM_I) {    
-        printf_TRILE(">>> [LISDE12] WRONG ID: WHO_AM_I=0x%02X (expected 0x33) <<<\n", id);
+        vota_printf(">>> [LISDE12] WRONG ID: WHO_AM_I=0x%02X (expected 0x33) <<<\n", id);
         i2c_read(REG_WHO_AM_I, &id);
     } 
 
-    printf_TRILE(">>> [LISDE12] detected (0x33) <<<\n");
+    vota_printf(">>> [LISDE12] detected (0x33) <<<\n");
 
     // Enable internal Temperature Sensor
     i2c_write(TEMP_CFG_REG, TEMP_CFG_VAL);
@@ -219,10 +219,10 @@ static bool lis2_acc_read_raw(void)
     int8_t yh = (int8_t)raw[3];
     int8_t zh = (int8_t)raw[5];
 
-    // ±2 g  ~15.6 mg/LSB
-    // ±4 g  ~31.2 mg/LSB
-    // ±8 g  ~62.4 mg/LSB
-    // ±16 g ~124.8 mg/LSB
+    // ï¿½2 g  ~15.6 mg/LSB
+    // ï¿½4 g  ~31.2 mg/LSB
+    // ï¿½8 g  ~62.4 mg/LSB
+    // ï¿½16 g ~124.8 mg/LSB
 
     /* Scale to milli-G (mg).
        Sensitivity factor for +/- 2g range in 8-bit mode: ~15.6 mg/LSB.
@@ -231,7 +231,7 @@ static bool lis2_acc_read_raw(void)
     y_mg = yh * 15.6f;
     z_mg = zh * 15.6f;
 
-    printf_TRILE("\n>>> [LISDE12]: X = %d Y = %d Z = %d",
+    vota_printf("\n>>> [LISDE12]: X = %d Y = %d Z = %d",
            x_mg, y_mg, z_mg);
 
     return true;
@@ -239,7 +239,7 @@ static bool lis2_acc_read_raw(void)
 
 /**
  * @brief Reads the internal temperature sensor of the LIS2DE12.
- * @details The sensor provides a delta value relative to a reference (typically 25°C).
+ * @details The sensor provides a delta value relative to a reference (typically 25ï¿½C).
  * @param[out] temp Pointer to store the calculated temperature in Celsius.
  * @return true if communication succeeded, false otherwise.
  */
@@ -257,7 +257,7 @@ static bool lis2_temp_read_raw(int16_t *temp)
     int16_t raw_temp   = (int16_t)((temp_h << 8) | (uint8_t)temp_l);
 
      /* * Calculation logic: 
-     * Reference temperature is ~25°C. The delta is primarily in the High byte.
+     * Reference temperature is ~25ï¿½C. The delta is primarily in the High byte.
      * Shift right by 8 to get the signed delta from temp_h.
      */
     *temp = (*temp & 0xFF00) | (uint8_t)(25 + (int8_t)temp_h); 

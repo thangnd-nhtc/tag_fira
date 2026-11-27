@@ -44,7 +44,7 @@ void ble_stack_init(void)
 {
     // Request to enable the SoftDevice handler.
     // This starts the internal 32kHz clock and prepares the SoC for BLE operations.
-    TRILE_CHECK_ERROR(nrf_sdh_enable_request(), "[BLE] SOFTDEVICE_ENABLE", 1, 1);
+    VOTA_CHECK_ERROR(nrf_sdh_enable_request(), "[BLE] SOFTDEVICE_ENABLE", 1, 1);
 
     // Variable to hold the start address of the application RAM.
     // The SoftDevice needs a portion of RAM; this variable will be updated
@@ -53,15 +53,15 @@ void ble_stack_init(void)
 
     // Configure the BLE stack with default settings defined by APP_BLE_CONN_CFG_TAG.
     // This includes settings like the number of connections, GATT table size, etc.
-    TRILE_CHECK_ERROR(nrf_sdh_ble_default_cfg_set(APP_BLE_CONN_CFG_TAG, &ram_start), "[BLE] SOFTDEVICE_CONFIG", 1, 0);
+    VOTA_CHECK_ERROR(nrf_sdh_ble_default_cfg_set(APP_BLE_CONN_CFG_TAG, &ram_start), "[BLE] SOFTDEVICE_CONFIG", 1, 0);
 
     // Enable the BLE stack.
     // After this call, the SoftDevice is ready to handle GAP and GATT operations.
-    TRILE_CHECK_ERROR(nrf_sdh_ble_enable(&ram_start), "[BLE] SOFTDEVICE_ENABLE", 1, 0);
+    VOTA_CHECK_ERROR(nrf_sdh_ble_enable(&ram_start), "[BLE] SOFTDEVICE_ENABLE", 1, 0);
 
     // Enable the internal DC/DC buck converter (ISP3080 includes internal DC/DC inductors)
     // to reduce CPU and BLE Radio current consumption by ~25-30%.
-    TRILE_CHECK_ERROR(sd_power_dcdc_mode_set(NRF_POWER_DCDC_ENABLE), "[BLE] DCDC_ENABLE", 1, 0);
+    VOTA_CHECK_ERROR(sd_power_dcdc_mode_set(NRF_POWER_DCDC_ENABLE), "[BLE] DCDC_ENABLE", 1, 0);
 }
 
 
@@ -110,16 +110,16 @@ void advertising_init(void)
 
     /* Encode and Register the Advertising Set */
     // Pack the 'advdata' structure into the raw byte array (m_enc_advdata)
-    TRILE_CHECK_ERROR(ble_advdata_encode(&advdata, m_adv_data.adv_data.p_data, &m_adv_data.adv_data.len), "[BLE] ADVDATA_ENCODE", DEBUG, NEWLINE);
+    VOTA_CHECK_ERROR(ble_advdata_encode(&advdata, m_adv_data.adv_data.p_data, &m_adv_data.adv_data.len), "[BLE] ADVDATA_ENCODE", DEBUG, NEWLINE);
 
     // Apply the configuration to the SoftDevice. Reset on failure to ensure system recovery.
     while(sd_ble_gap_adv_set_configure(&m_adv_handle, &m_adv_data, &m_adv_params) != NRF_SUCCESS)
     {
-        printf_TRILE(">>> [BLE_ADV]: GAP_ADV_SET_CONFIG ERROR <<<\n");
+        vota_printf(">>> [BLE_ADV]: GAP_ADV_SET_CONFIG ERROR <<<\n");
         nrf_delay_ms(1000);
         sd_nvic_SystemReset();
     }
-    printf_TRILE(">>> [BLE_ADV]: GAP_ADV_SET_CONFIG SUCCESSFULL <<<\n");
+    vota_printf(">>> [BLE_ADV]: GAP_ADV_SET_CONFIG SUCCESSFULL <<<\n");
 }
 
 
@@ -163,15 +163,15 @@ void advertising_send(beacon_frame_t * m_beacon_packet)
     if (err_code == NRF_SUCCESS && DEBUG_BLE_SEND)
     {
         debug_beacon_send();
-        printf_TRILE(">>> [BLE_ADV]: SUCCESSFUL!\n\n");
+        vota_printf(">>> [BLE_ADV]: SUCCESSFUL!\n\n");
     }
     else if (err_code == NRF_ERROR_INVALID_STATE && DEBUG_BLE_SEND)
     {
-        printf_TRILE(">>> [BLE_ADV]: WARNING - RADIO BUSY.\n\n");
+        vota_printf(">>> [BLE_ADV]: WARNING - RADIO BUSY.\n\n");
     }
     else if(DEBUG_BLE_SEND)
     {
-        printf_TRILE(">>> [BLE_ADV]: ERROR - SEND FAIL (0x%X)\n", (unsigned int)err_code);
+        vota_printf(">>> [BLE_ADV]: ERROR - SEND FAIL (0x%X)\n", (unsigned int)err_code);
     }
 }
 
@@ -194,7 +194,7 @@ void ble_scan_control(bool enable)
     if (enable && !flag.ble.scan.ctr)
     {
         // nrf_ble_scan_start handles the lower-level SoftDevice scan request
-        TRILE_CHECK_ERROR(nrf_ble_scan_start(&m_scan), "[BLE_SCAN]: SCAN_START", 1, 0);
+        VOTA_CHECK_ERROR(nrf_ble_scan_start(&m_scan), "[BLE_SCAN]: SCAN_START", 1, 0);
         flag.ble.scan.ctr = true;
     }
     // Stop scanning if disabled and currently active
@@ -204,7 +204,7 @@ void ble_scan_control(bool enable)
         nrf_ble_scan_stop();
 
         #ifdef DEBUG_BLE_REV
-            printf_TRILE(">>> [BLE_SCAN]: STOP SUCCESFFULY\n");
+            vota_printf(">>> [BLE_SCAN]: STOP SUCCESFFULY\n");
         #endif
 
         flag.ble.scan.ctr = false;
@@ -235,7 +235,7 @@ void scan_evt_handler(scan_evt_t const * p_scan_evt)
         case NRF_BLE_SCAN_EVT_SCAN_TIMEOUT:
         {
             #ifdef DEBUG_BLE_REV
-                printf_TRILE(">>> [BLE_SCAN]: TIMEOUT. RESTART SCAN...\r\n");
+                vota_printf(">>> [BLE_SCAN]: TIMEOUT. RESTART SCAN...\r\n");
             #endif
 
             (void) nrf_ble_scan_start(&m_scan);
@@ -260,13 +260,13 @@ void scan_ble_default_init(void)
     nrf_ble_scan_init_t init_scan;
     memset(&init_scan, 0, sizeof(init_scan));
 
-    // Configure scan parameters for power saving
-    // Duty Cycle = (Window / Interval) * 100% = (100ms / 500ms) = 20%.
+    // Configure scan parameters for fast wake discovery WITH original 20% low idle power (~0.94 mA):
+    // Duty Cycle = (Window / Interval) * 100% = (40ms / 200ms) = 20% (full 3-ch sweep in 0.60s vs 1.50s!).
     static ble_gap_scan_params_t m_scan_param = 
     {
         .active        = 0,                                   // Passive scanning (listen only, no scan requests) to reduce power consumption
-        .interval      = MSEC_TO_UNITS(500, UNIT_0_625_MS), // Scan interval: 500ms
-        .window        = MSEC_TO_UNITS(100, UNIT_0_625_MS), // RX window: 100ms (20% duty cycle)
+        .interval      = MSEC_TO_UNITS(200, UNIT_0_625_MS), // Scan interval: 200ms (rotates 37/38/39 in 0.60s)
+        .window        = MSEC_TO_UNITS(40, UNIT_0_625_MS),  // RX window: 40ms (20% duty cycle — zero extra battery drain!)
         .filter_policy = BLE_GAP_SCAN_FP_ACCEPT_ALL,          // Accept all advertising packets
         .timeout       = 0,                                   // Continuous scanning (manually controlled by timer)
     };
@@ -275,17 +275,16 @@ void scan_ble_default_init(void)
     init_scan.p_scan_param     = &m_scan_param; // Assign power-saving parameters here
     init_scan.conn_cfg_tag     = APP_BLE_CONN_CFG_TAG;
 
-    TRILE_CHECK_ERROR(nrf_ble_scan_init(&m_scan, &init_scan, scan_evt_handler), "[BLE_SCAN]: DEFAULT_INIT", 1, 0);
+    VOTA_CHECK_ERROR(nrf_ble_scan_init(&m_scan, &init_scan, scan_evt_handler), "[BLE_SCAN]: DEFAULT_INIT", 1, 0);
 
     flag.ble.scan.state = SCAN_DEFAULT;
     ble_scan_control(1);
 }
 
 /** OK
- * @brief  Initializes the BLE scanning module in request state.
- * @details Configures passive scanning to listen for nearby beacons without 
- * sending scan requests. This setup uses a duty cycle (300ms window / 500ms interval) 
- * to balance discovery latency and power consumption.
+ * @brief  Initializes the BLE scanning module in request / DHCP Offer wait state.
+ * @details Uses near-continuous passive RX (150ms window / 160ms interval = 94% duty cycle)
+ * so DHCP Offers from Windows BLE Advertiser are captured within ~50-200ms.
  */
 void scan_ble_request_init(void)
 {
@@ -294,12 +293,12 @@ void scan_ble_request_init(void)
     nrf_ble_scan_init_t init_scan;
     memset(&init_scan, 0, sizeof(init_scan));
 
-    // Configure scan parameters for power saving
+    // Near-continuous RX during short DHCP Offer / command request window
     static ble_gap_scan_params_t m_scan_param = 
     {
-        .active        = 0,                                  // Passive scanning (listen only, no scan requests) to reduce power consumption
-        .interval      = MSEC_TO_UNITS(500, UNIT_0_625_MS),  // Scan every 2 second
-        .window        = MSEC_TO_UNITS(400, UNIT_0_625_MS),  // Open RX window for 200ms only 
+        .active        = 0,                                  // Passive scanning
+        .interval      = MSEC_TO_UNITS(160, UNIT_0_625_MS),  // Rotate BLE ch 37/38/39 every 160ms
+        .window        = MSEC_TO_UNITS(150, UNIT_0_625_MS),  // Open RX window 150ms (94% duty cycle)
         .filter_policy = BLE_GAP_SCAN_FP_ACCEPT_ALL,         // Accept all advertising packets
         .timeout       = 0,                                  // Continuous scanning (manually controlled by timer)
     };
@@ -308,7 +307,7 @@ void scan_ble_request_init(void)
     init_scan.p_scan_param     = &m_scan_param;        // Assign power-saving parameters here
     init_scan.conn_cfg_tag     = APP_BLE_CONN_CFG_TAG;
 
-    TRILE_CHECK_ERROR(nrf_ble_scan_init(&m_scan, &init_scan, scan_evt_handler), "[BLE_SCAN]: REQUEST_INIT", 1, 0);
+    VOTA_CHECK_ERROR(nrf_ble_scan_init(&m_scan, &init_scan, scan_evt_handler), "[BLE_SCAN]: REQUEST_INIT", 1, 0);
 
     flag.ble.scan.state = SCAN_REQUEST;
     ble_scan_control(1);

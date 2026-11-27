@@ -1,4 +1,4 @@
-#include "define_TRILE.h"
+#include "tag_config.h"
 
 #if (DEVICE == VOTA_ECARD)
 
@@ -36,7 +36,7 @@ void handle_button_airplan(uint16_t timer_int_ms)
 
             STATE = STATE_AIRPLAN;
         }
-        printf_TRILE(  "\n>>> [BUTTON] : AIRPLAN = %d", m_btn.airplan.cnt_enter);
+        vota_printf(  "\n>>> [BUTTON] : AIRPLAN = %d", m_btn.airplan.cnt_enter);
     }
 
     /* --- CASE B: SYSTEM IN AIRPLANE MODE --- */
@@ -48,7 +48,7 @@ void handle_button_airplan(uint16_t timer_int_ms)
             m_btn.airplan.cnt_exit = 0;
             STATE = STATE_DEFAULT;
         }
-        printf_TRILE(  "\n>>> [BUTTON] : AIRPLAN = %d", m_btn.airplan.cnt_exit);
+        vota_printf(  "\n>>> [BUTTON] : AIRPLAN = %d", m_btn.airplan.cnt_exit);
     }
 }
 

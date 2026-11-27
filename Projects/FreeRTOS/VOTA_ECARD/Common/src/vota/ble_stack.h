@@ -17,7 +17,7 @@
 #include "nrf_ble_scan.h"
 
 #include "sys_flags.h"    // Used flag.ble.scan_ctr, flag.ble.scan_evt
-#include "sys_debug.h"    // Used TRILE_CHECK_ERROR
+#include "sys_debug.h"    // Used VOTA_CHECK_ERROR
 #include "beacon_rx.h"    // Used beacon_data_parse
 #include "beacon_frame.h" // Used beacon_frame_send
 

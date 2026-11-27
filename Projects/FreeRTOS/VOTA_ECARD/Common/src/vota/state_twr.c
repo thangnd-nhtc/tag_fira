@@ -38,23 +38,23 @@ static bool is_valid_frame_twr(uint8_t *p_rx_buf, uint8_t *p_target_id, uint8_t 
     p_rx_buf[ALL_MSG_SN_IDX]    = 0;
     rx_poll_msg[ALL_MSG_SN_IDX] = 0;
 
-    printf_TRILE("\n[TWR ID CHECK]");
+    vota_printf("\n[TWR ID CHECK]");
 
-    printf_TRILE("\nTARGET ID (EXPECTED): ");
+    vota_printf("\nTARGET ID (EXPECTED): ");
     for (int i = 0; i < 5; i++) {
-        printf_TRILE("%02X ", p_target_id[i]);
+        vota_printf("%02X ", p_target_id[i]);
     }
 
-    printf_TRILE("\nTARGET MAC(EXPECTED): ");
+    vota_printf("\nTARGET MAC(EXPECTED): ");
     for (int i = 0; i < 5; i++) {
-        printf_TRILE("%02X ", p_target_mac[i]);
+        vota_printf("%02X ", p_target_mac[i]);
     }
 
-    printf_TRILE("\nRCV ID    (ACTUAL):   ");
+    vota_printf("\nRCV ID    (ACTUAL):   ");
     for (int i = RX_POLL_SIZE - 7; i < RX_POLL_SIZE - 2; i++) {
-        printf_TRILE("%02X ", p_rx_buf[i]);
+        vota_printf("%02X ", p_rx_buf[i]);
     }
-    printf_TRILE("\nRESULT: %s\n\n", is_id_match ? "MATCHED" : "MISMATCH");
+    vota_printf("\nRESULT: %s\n\n", is_id_match ? "MATCHED" : "MISMATCH");
 
     return is_id_match;
 }
@@ -63,7 +63,7 @@ void handle_TwrState(void)
 {
     if (!vota_uwb_ensure_awake())
     {
-        printf_TRILE(">>> [TWR]: DW_IC WAKE_UP FAIL\n");
+        vota_printf(">>> [TWR]: DW_IC WAKE_UP FAIL\n");
         return;
     }
 
@@ -139,11 +139,11 @@ void handle_TwrState(void)
                 {
                     time_out_twr = 0;
 
-                    printf_TRILE(">>> [TWR] TX_RESP_MSG:");
+                    vota_printf(">>> [TWR] TX_RESP_MSG:");
                     for (int j = 0; j < (int)sizeof(tx_resp_msg); j++) {
-                        printf_TRILE("%02X ", tx_resp_msg[j]);
+                        vota_printf("%02X ", tx_resp_msg[j]);
                     }
-                    printf_TRILE("\n");
+                    vota_printf("\n");
 
                     /* Poll DW IC until TX frame sent event set. */
                     uint32_t tx_wait = 100000;
@@ -165,7 +165,7 @@ void handle_TwrState(void)
                 }
                 else
                 {
-                    printf_TRILE(">>> [TWR] TX_RESP_MSG: ERROR\n");
+                    vota_printf(">>> [TWR] TX_RESP_MSG: ERROR\n");
                 }
             }
         }
@@ -184,7 +184,7 @@ void handle_TwrState_Timer(void)
 {
     time_out_twr += TIMER_INT.REF;
 
-    printf_TRILE("\n>>>[TWR]: TIMEOUT: %d\n", time_out_twr);
+    vota_printf("\n>>>[TWR]: TIMEOUT: %d\n", time_out_twr);
 
 #if (DEVICE == ONTRAK_SIGNAL_RX)
 

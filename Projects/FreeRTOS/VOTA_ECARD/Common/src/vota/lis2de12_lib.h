@@ -1,7 +1,7 @@
 #ifndef LIS2DE12_LIB_H__
 #define LIS2DE12_LIB_H__
 
-#include "define_TRILE.h"
+#include "tag_config.h"
 
 #if (DEVICE == VOTA_ECARD)
 
@@ -18,7 +18,7 @@
 #include "app_util_platform.h"
 
 #include "uwb_frame.h"    // Used tx_tag.Data.TAG.Motion 
-#include "sys_debug.h"    // Used TRILE_CHECK_ERROR
+#include "sys_debug.h"    // Used VOTA_CHECK_ERROR
 #include "sys_flags.h"    // Used flag.motion
 #include "timer_types.h" // Used TIMER_T.MOTION.OFF
 
@@ -91,9 +91,9 @@ SDO_PU_DISC (bit 7): controls the internal pull-up connected to the SDO/SA0 pin.
 Bits 0..6: keep them at their default values to ensure correct operation. 
 (Bit 4 is 1 by default, so the reset value of the register is typically 0x10.)
 
-The SA0 pin selects the I²C address (0x18 when SA0=0, 0x19 when SA0=1).
+The SA0 pin selects the Iï¿½C address (0x18 when SA0=0, 0x19 when SA0=1).
 - If SA0 is tied to GND (address 0x18) and you want to minimize leakage current, you can set SDO_PU_DISC=1 to disconnect the internal pull-up.
-- If SA0 is tied to VDD or follows your module’s default design, just keep the default setting
+- If SA0 is tied to VDD or follows your moduleï¿½s default design, just keep the default setting
 
 */
 #define CTRL_REG0 0x1E
@@ -130,14 +130,14 @@ Xen X-axis enable. Default value: 1
 
 REGISTER: HPM1 HPM0 HPCF2 HPCF1 FDS HPCLICK HP_IA2 HP_IA1
 
-- HPM1:HPM0 (bits 7..6) – High-pass filter mode
+- HPM1:HPM0 (bits 7..6) ï¿½ High-pass filter mode
 
 + 00 Normal (baseline is reset by reading REFERENCE (0x26)).
 + 01 Reference signal for filtering (baseline taken from REFERENCE).
 + 10 Normal mode (variant per datasheet).
 + 11 Autoreset on interrupt event (commonly used for motion detection).
 
-- HPCF[1:0] (bits 5..4) – High-pass cutoff frequency (depends on ODR)
+- HPCF[1:0] (bits 5..4) ï¿½ High-pass cutoff frequency (depends on ODR)
 At ODR = 100 Hz (Low-Power) the approximate cutoffs are:
 
 + 00 2 Hz
@@ -146,13 +146,13 @@ At ODR = 100 Hz (Low-Power) the approximate cutoffs are:
 + 11 0.2 Hz
 (For other ODRs, the cutoff changes per the datasheet table.)
 
-- FDS (bit 3) – Filtered Data Selection
+- FDS (bit 3) ï¿½ Filtered Data Selection
 + 0 HPF bypassed on OUT_x / FIFO (raw data).
 + 1 HPF-filtered data sent to OUT_x and FIFO.
 
-- HPCLICK (bit 2) – Enable HPF for the CLICK function.
-- HP_IA2 (bit 1)  – Enable HPF for Interrupt 2 (AOI2) engine.
-- HP_IA1 (bit 0)  – Enable HPF for Interrupt 1 (AOI1) engine.
+- HPCLICK (bit 2) ï¿½ Enable HPF for the CLICK function.
+- HP_IA2 (bit 1)  ï¿½ Enable HPF for Interrupt 2 (AOI2) engine.
+- HP_IA1 (bit 0)  ï¿½ Enable HPF for Interrupt 1 (AOI1) engine.
 
 */
 #define CTRL_REG2     0x21
@@ -164,30 +164,30 @@ At ODR = 100 Hz (Low-Power) the approximate cutoffs are:
 
 REGISTER: BDU 0 FS1 FS0 0 ST1 ST0 SIM
 
-- BDU (b7) – Block Data Update
+- BDU (b7) ï¿½ Block Data Update
 
 + 0: output registers are continuously updated (MSB/LSB may be inconsistent if read mid-update).
 + 1: output registers are not updated until both L and H have been read ? prevents torn frames. (Recommended ON.)
 
-- FS1:FS0 (b5:b4) – full-scale selection
+- FS1:FS0 (b5:b4) ï¿½ full-scale selection
 
-+ 00 ±2 g
-+ 01 ±4 g
-+ 10 ±8 g
-+ 11 ±16 g
++ 00 ï¿½2 g
++ 01 ï¿½4 g
++ 10 ï¿½8 g
++ 11 ï¿½16 g
 
-- ST1:ST0 (b2:b1) – self-test enable
+- ST1:ST0 (b2:b1) ï¿½ self-test enable
 
 + 00 normal (self-test off)
 + 01 self-test 0
 + 10 self-test 1
 + 11 not used
 
-- SIM (b0) – SPI mode
+- SIM (b0) ï¿½ SPI mode
 
 + 0 4-wire SPI (default)
 + 1 3-wire SPI
-(No effect in I²C mode.)
+(No effect in Iï¿½C mode.)
 
 */
 #define CTRL_REG4     0x23

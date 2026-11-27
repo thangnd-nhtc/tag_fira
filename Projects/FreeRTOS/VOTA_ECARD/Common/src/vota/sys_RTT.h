@@ -5,7 +5,7 @@
 #include "nrf_delay.h"
 #include "SEGGER_RTT.h"
 
-#include "define_TRILE.h"
+#include "tag_config.h"
 
 #include "sys_flags.h"
 #include "sys_debug.h"

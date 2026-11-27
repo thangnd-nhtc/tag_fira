@@ -14,7 +14,7 @@
 #include "qos.h"
 #include "SEGGER_RTT.h"
 
-#include "vota/define_TRILE.h"
+#include "vota/tag_config.h"
 #include "vota/sys_flags.h"
 #include "vota/sys_debug.h"
 #include "vota/sys_RTT.h"

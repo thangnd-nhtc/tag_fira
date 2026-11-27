@@ -44,15 +44,15 @@ static bool flash_check_valid(flash_t *data)
     // Basic validation: Safety check
     if (data == NULL) 
     {
-        printf_TRILE(">>> [FLASH_CHECK]: FLASH_NULL_DATA! <<<\n");
+        vota_printf(">>> [FLASH_CHECK]: FLASH_NULL_DATA! <<<\n");
         return false;
     }
 
     // Magic Number check: Detect uninitialized or wiped flash memory
     if (data->CFG_MAGIC != FLASH_DEFAULT.CFG_MAGIC) 
     {
-      printf_TRILE(">>> [FLASH_CHECK]: MAGIC_NUMBER_MISMATCH! <<<\n");
-      printf_TRILE(">>> EXPECTED: 0x%08X, RECEIVED: 0x%08X\n", 
+      vota_printf(">>> [FLASH_CHECK]: MAGIC_NUMBER_MISMATCH! <<<\n");
+      vota_printf(">>> EXPECTED: 0x%08X, RECEIVED: 0x%08X\n", 
               (unsigned int)FLASH_DEFAULT.CFG_MAGIC, 
               (unsigned int)data->CFG_MAGIC);
       return false;
@@ -65,15 +65,15 @@ static bool flash_check_valid(flash_t *data)
     // Comparison: Verify if calculated CRC matches the stored CRC
     if (calculated_crc != data->CRC) 
     {
-      printf_TRILE(">>> [FLASH_CHECK]: CRC_CHECK_FAILED! <<<\n");
-      printf_TRILE(">>> CALCULATED: 0x%04X, STORED: 0x%04X\n", 
+      vota_printf(">>> [FLASH_CHECK]: CRC_CHECK_FAILED! <<<\n");
+      vota_printf(">>> CALCULATED: 0x%04X, STORED: 0x%04X\n", 
               calculated_crc, 
               data->CRC);
       return false;
     }
 
-    printf_TRILE(">>> [FLASH_CHECK]: FLASH_VALIDATION_PASSED (MAGIC & CRC OK) <<<\n");
-    printf_TRILE(">>> CFG_MAGIC: 0x%04X, CRC: 0x%04X <<<\n", 
+    vota_printf(">>> [FLASH_CHECK]: FLASH_VALIDATION_PASSED (MAGIC & CRC OK) <<<\n");
+    vota_printf(">>> CFG_MAGIC: 0x%04X, CRC: 0x%04X <<<\n", 
           data->CFG_MAGIC, 
           data->CRC);
 
@@ -181,16 +181,16 @@ static bool wait_ready_flash(nrf_fstorage_t const * p_fs)
 void fstorage_evt_handler(nrf_fstorage_evt_t * p_evt)
 {
     if (p_evt->result != NRF_SUCCESS) {
-        printf_TRILE("\n>>> [FLASH_EVT]  : ERROR at addr=0x%08x rc=0x%08x", p_evt->addr, p_evt->result);
+        vota_printf("\n>>> [FLASH_EVT]  : ERROR at addr=0x%08x rc=0x%08x", p_evt->addr, p_evt->result);
         return;
     }
 
     switch (p_evt->id) {
     case NRF_FSTORAGE_EVT_WRITE_RESULT:
-        printf_TRILE("\n>>> [FLASH_EVT]  : WRITE DONE 0x%08x len=%u", p_evt->addr, p_evt->len);
+        vota_printf("\n>>> [FLASH_EVT]  : WRITE DONE 0x%08x len=%u", p_evt->addr, p_evt->len);
         break;
     case NRF_FSTORAGE_EVT_ERASE_RESULT:
-        printf_TRILE("\n>>> [FLASH_EVT]  : ERASE DONE 0x%08x pages=%u", p_evt->addr, p_evt->len);
+        vota_printf("\n>>> [FLASH_EVT]  : ERASE DONE 0x%08x pages=%u", p_evt->addr, p_evt->len);
         break;
     default:
         break;
@@ -246,7 +246,7 @@ static bool flash_clear_data(void)
     ret_code_t rc = nrf_fstorage_erase(&g_fstorage_cfg, g_fstorage_cfg.start_addr, pages, NULL);
     if (rc != NRF_SUCCESS) 
     {
-        printf_TRILE("\n>>> [FLASH_ERASE]: REQUEST FAIL: 0x%08x", rc);
+        vota_printf("\n>>> [FLASH_ERASE]: REQUEST FAIL: 0x%08x", rc);
         return false;
     }
     
@@ -292,13 +292,13 @@ static bool flash_save_data(flash_t *data)
     // Block execution until the Flash operation is reported complete
     if (err_code != NRF_SUCCESS) 
     {
-        printf_TRILE("\n>>> [FLASH_WRITE]: REQUEST FAIL: 0x%08x", err_code);
+        vota_printf("\n>>> [FLASH_WRITE]: REQUEST FAIL: 0x%08x", err_code);
         return false;
     }
   
     if (wait_ready_flash(&g_fstorage_cfg)) 
     {
-        printf_TRILE("\n>>> [FLASH_WRITE]: REQUEST SUCCESSFUL\n\n");
+        vota_printf("\n>>> [FLASH_WRITE]: REQUEST SUCCESSFUL\n\n");
     }
 
     // Final Verification (Read back and check CRC)
@@ -306,13 +306,13 @@ static bool flash_save_data(flash_t *data)
     if (flash_read_data(&verify_data)) 
     {
         if (verify_data.CRC == tmp.CRC) {
-            printf_TRILE(">>> [FLASH_WRITE]: DATA VERIFIED SUCCESSFUL\n");
-            printf_TRILE(">>> [FLASH_WRITE]: SAVE DATA SUCCESSFUL\n\n");
+            vota_printf(">>> [FLASH_WRITE]: DATA VERIFIED SUCCESSFUL\n");
+            vota_printf(">>> [FLASH_WRITE]: SAVE DATA SUCCESSFUL\n\n");
             return true;
         }
     }
 
-    printf_TRILE(">>> [FLASH_WRITE]: VERIFICATION FAILED!\n\n");
+    vota_printf(">>> [FLASH_WRITE]: VERIFICATION FAILED!\n\n");
     return false;
 }
 
@@ -340,15 +340,15 @@ bool flash_init(void)
     g_fstorage_cfg.start_addr = 0x76000;
     g_fstorage_cfg.end_addr   = 0x78000;
 
-    printf_TRILE("\n>>> [FLASH_INIT]: PAGE_SIZE = %lu - CODE_SIZE = %lu - FLASH_CFG_PAGES = %lu\n",
+    vota_printf("\n>>> [FLASH_INIT]: PAGE_SIZE = %lu - CODE_SIZE = %lu - FLASH_CFG_PAGES = %lu\n",
            page_sz, code_sz, (unsigned long)FLASH_CFG_PAGES);
-    printf_TRILE(">>> [FLASH_INIT]: START_ADDR = 0x%08lX - END_ADDR = 0x%08lX\n",
+    vota_printf(">>> [FLASH_INIT]: START_ADDR = 0x%08lX - END_ADDR = 0x%08lX\n",
            (unsigned long)g_fstorage_cfg.start_addr,
            (unsigned long)g_fstorage_cfg.end_addr);
 
     // --- IMPORTANT: Use nrf_fstorage_sd backend ---
     // NOTE: ble_stack_init() MUST be called BEFORE this function.
-    TRILE_CHECK_ERROR(nrf_fstorage_init(&g_fstorage_cfg, &nrf_fstorage_sd, NULL), "FLASH STORAGE INIT", 1, 1);
+    VOTA_CHECK_ERROR(nrf_fstorage_init(&g_fstorage_cfg, &nrf_fstorage_sd, NULL), "FLASH STORAGE INIT", 1, 1);
 
     /**
      * Try to load configuration from Flash with a retry mechanism.
@@ -363,15 +363,15 @@ bool flash_init(void)
         }
     
         retry--;
-        printf_TRILE("\n>>> [FLASH_INIT]: READ FAILED, RETRYING... (%d ATTEMPTS LEFT) <<<\n", retry);
+        vota_printf("\n>>> [FLASH_INIT]: READ FAILED, RETRYING... (%d ATTEMPTS LEFT) <<<\n", retry);
         nrf_delay_ms(1000); // Short delay to allow voltage/hardware to stabilize
     }
 
     if(retry == 0)
     {
         // All retries failed - data is likely corrupted or not initialized
-        printf_TRILE(">>> [FLASH_INIT]: STORAGE READ ERROR: DATA CORRUPTED OR UNINITIALIZED <<<\n");
-        printf_TRILE(">>> [FLASH_INIT]: FALLING BACK TO DEFAULT CONFIGURATION <<<\n");
+        vota_printf(">>> [FLASH_INIT]: STORAGE READ ERROR: DATA CORRUPTED OR UNINITIALIZED <<<\n");
+        vota_printf(">>> [FLASH_INIT]: FALLING BACK TO DEFAULT CONFIGURATION <<<\n");
 
         // Load factory defaults into the runtime buffer
         flash_default_update();
@@ -379,14 +379,14 @@ bool flash_init(void)
     }
     else 
     {
-        printf_TRILE(">>> [FLASH_INIT]: STORAGE CONFIG LOADED SUCCESSFULLY <<<\n");
+        vota_printf(">>> [FLASH_INIT]: STORAGE CONFIG LOADED SUCCESSFULLY <<<\n");
     }
 
-    printf_TRILE("\n>>> [FLASH_INIT]: SIZE OF FLASH_T = %u bytes <<<\n", sizeof(flash_t));
+    vota_printf("\n>>> [FLASH_INIT]: SIZE OF FLASH_T = %u bytes <<<\n", sizeof(flash_t));
     while (sizeof(flash_t) % 4 != 0) 
     {
-        printf_TRILE(">>> [FLASH_INIT]: WARNING: SIZE OF FLASH_T IS NOT ALIGNED TO 4 BYTES! <<<\n");
-        printf_TRILE(">>> [FLASH_INIT]: SIZE OF FLASH_T = %u bytes <<<\n\n", sizeof(flash_t));
+        vota_printf(">>> [FLASH_INIT]: WARNING: SIZE OF FLASH_T IS NOT ALIGNED TO 4 BYTES! <<<\n");
+        vota_printf(">>> [FLASH_INIT]: SIZE OF FLASH_T = %u bytes <<<\n\n", sizeof(flash_t));
         nrf_delay_ms(1000);
     }
 

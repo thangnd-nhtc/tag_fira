@@ -62,6 +62,7 @@ static void fira_buf_append(struct string_measurement *buf, int *pos, const char
 static uint32_t session_id = 42;
 static uint32_t session_handle = 0;
 static bool started = false;
+static uint8_t s_consec_rx_miss = 0;
 static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *results, void *user_data);
 static void fira_range_diagnostics_ntf_cb(const struct fira_ranging_info *info, void *user_data);
 static void fira_session_status_ntf_cb(const struct fira_session_status_ntf_content *status, void *user_data);
@@ -73,6 +74,7 @@ void fira_set_default_params(bool controller)
 {
     fira_param_t *fira_params = get_fira_config();
     struct session_parameters *session_params = &fira_params->session;
+    memset(session_params, 0, sizeof(*session_params));
 
     if (controller)
     {
@@ -417,6 +419,7 @@ static error_e fira_app_process_init(bool controller, void const *arg)
     struct fbs_session_init_rsp rsp;
 
     session_id = fira_param->session_id;
+    s_consec_rx_miss = 0;
     uint16_t string_len = STR_SIZE * (controller ? fira_param->controlees_params.n_controlees : 1);
 
     output_result.str = qmalloc(string_len);
@@ -876,13 +879,23 @@ static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *
     bool round_ok = (results->n_measurements > 0 && results->measurements[0].status == 0);
     if (round_ok)
     {
+        s_consec_rx_miss = 0;
         bsp_board_led_invert(0);
         bsp_board_led_off(1);
     }
     else
     {
-        bsp_board_led_off(0);
-        bsp_board_led_invert(1);
+        if (s_consec_rx_miss < 255U)
+        {
+            s_consec_rx_miss++;
+        }
+        /* Only light LED_ERROR (Green LED_2) after >=4 consecutive missed rounds;
+         * ignore single-round sync misses (e.g. right after TDM UL-TDoA or brief hand shadow). */
+        if (s_consec_rx_miss >= 4U)
+        {
+            bsp_board_led_off(0);
+            bsp_board_led_invert(1);
+        }
     }
     fira_vota_on_ranging_round_done(round_ok);
     int len = 0;

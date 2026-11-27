@@ -1,4 +1,4 @@
-#include "define_TRILE.h" 
+#include "tag_config.h" 
 
 #if (DEVICE == VOTA_ECARD)
 
@@ -100,7 +100,7 @@ void charger_pin_interrupt_handler(nrf_drv_gpiote_pin_t pin, nrf_gpiote_polarity
     // restore full operational capacity.
     if(flag.mode.eco && IS_CHARGER_DETECTED())
     {
-        printf_TRILE("\n\n========== OUT POWER_SAVE_MODE ==========\n\n");
+        vota_printf("\n\n========== OUT POWER_SAVE_MODE ==========\n\n");
 
         wakeup_timer_stop();
         wakeup_timer_set(TIMER_INT.DEFAULT);
@@ -151,14 +151,14 @@ void charger_pin_init(void)
     // Attempt to register the handler; retry and log error on failure
     while(nrf_drv_gpiote_in_init(DETECT_CHARGER_PIN, &charger_config, charger_pin_interrupt_handler) != NRF_SUCCESS)
     {
-      printf_TRILE(">>> [CHARGE]: INTERRUPT CONFIG ERROR <<<\n");
+      vota_printf(">>> [CHARGE]: INTERRUPT CONFIG ERROR <<<\n");
       nrf_delay_ms(1000);
     }
 
     // Activate the interrupt event to start listening for hardware transitions
     nrf_drv_gpiote_in_event_enable(DETECT_CHARGER_PIN, true);
 
-    printf_TRILE(">>> [CHARGE]: INTERRUPT INIT SUCCESSFULL <<<\n");
+    vota_printf(">>> [CHARGE]: INTERRUPT INIT SUCCESSFULL <<<\n");
 }
 
 #endif // (DEVICE == VOTA_ECARD)

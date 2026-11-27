@@ -56,7 +56,7 @@ void button_event_handler(nrf_drv_gpiote_pin_t pin, nrf_gpiote_polarity_t action
             // Wake up system timer for faster response during Airplane Mode
             if(flag.state.airplan)
             {
-                printf_TRILE("\n");
+                vota_printf("\n");
                 wakeup_timer_set(TIMER_INT.DEFAULT);
                 return;
             }
@@ -102,7 +102,7 @@ void button_event_handler(nrf_drv_gpiote_pin_t pin, nrf_gpiote_polarity_t action
             /* Power Saving: Switch back to long interval when not interacting */
             if(flag.state.airplan && TIMER_INT.REF != TIMER_INT.POWER_SAVE)
             {
-                printf_TRILE("\n");
+                vota_printf("\n");
                 wakeup_timer_set(TIMER_INT.POWER_SAVE);
             }
 
@@ -164,7 +164,7 @@ void button_init(void)
     button_config.pull = NRF_GPIO_PIN_PULLUP; 
 
     // Initialize the input event for the button pin
-    TRILE_CHECK_ERROR(nrf_drv_gpiote_in_init(BUTTON_PIN, &button_config, button_event_handler), "[BUTTON]: INTERRUPT CONFIG", 1, 1);
+    VOTA_CHECK_ERROR(nrf_drv_gpiote_in_init(BUTTON_PIN, &button_config, button_event_handler), "[BUTTON]: INTERRUPT CONFIG", 1, 1);
 
     // Enable the interrupt event for the button pin
     nrf_drv_gpiote_in_event_enable(BUTTON_PIN, true);

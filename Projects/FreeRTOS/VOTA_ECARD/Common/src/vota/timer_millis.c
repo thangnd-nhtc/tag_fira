@@ -64,7 +64,7 @@ void wakeup_timer_set(uint16_t TIMER_SET)
     else
     {
         xTimerChangePeriod(s_vota_wakeup_timer, pdMS_TO_TICKS(period_ms), 0);
-        printf_TRILE(">>> [TIMER_SYTEM]: VALUE_SETTING: %d\n", TIMER_SET);
+        vota_printf(">>> [TIMER_SYTEM]: VALUE_SETTING: %d\n", TIMER_SET);
     }
 }
 

@@ -40,7 +40,7 @@ void send_tx_tag_msg(uint32_t time_ms)
 
     // Print log before transmission
 
-    printf_TRILE("\n\n>>> [UWB_TX][%d]: Packet #%lu | ID=%lu | Button=%d | Motion=%d | Batt=%d | State=0x%02X\n",
+    vota_printf("\n\n>>> [UWB_TX][%d]: Packet #%lu | ID=%lu | Button=%d | Motion=%d | Batt=%d | State=0x%02X\n",
 
            time_ms,
            tx_tag.Packet_Id,

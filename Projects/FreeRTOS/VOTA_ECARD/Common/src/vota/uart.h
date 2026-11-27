@@ -1,7 +1,7 @@
 #ifndef UART_H
 #define UART_H
 
-#include "define_TRILE.h"
+#include "tag_config.h"
 
 /*
 ======================================================

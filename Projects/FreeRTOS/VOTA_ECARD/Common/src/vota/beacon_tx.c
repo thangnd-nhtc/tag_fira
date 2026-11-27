@@ -110,14 +110,14 @@ static void beacon_tx_frame_timer(uint8_t index)
         flag.ble.request.cmd    = 0xFF;
 
         #ifdef DEBUG_BLE_SEND
-            printf_TRILE("\n===== [BEACON_TX] COMPLETE_FRAME_TIMER =====\n");
+            vota_printf("\n===== [BEACON_TX] COMPLETE_FRAME_TIMER =====\n");
         #endif
         return;
     }
     else if(index == 0)
     {
         #ifdef DEBUG_BLE_SEND
-            printf_TRILE("\n===== [BEACON_TX] START_FRAME_TIMER =====\n");
+            vota_printf("\n===== [BEACON_TX] START_FRAME_TIMER =====\n");
         #endif
     }
 
@@ -153,7 +153,7 @@ static void beacon_tx_frame_timer(uint8_t index)
     beacon_frame_send.minor.high_byte = calculate_crc8(tx_value);
 
     #ifdef DEBUG_BLE_SEND
-        printf_TRILE(">>> [BEACON_TX]: SENDING INDEX %d | CMD: 0x%02X 0x%02X | VAL: 0x%02X\n", 
+        vota_printf(">>> [BEACON_TX]: SENDING INDEX %d | CMD: 0x%02X 0x%02X | VAL: 0x%02X\n", 
                 index, cmd->high_byte, cmd->low_byte, tx_value);
     #endif
 
@@ -199,7 +199,7 @@ static void beacon_tx_frame_config(uint8_t index)
         flag.ble.request.cmd    = 0xFF;
 
         #ifdef DEBUG_BLE_SEND
-            printf_TRILE("===== [BEACON_TX]: COMPLETE_FRAME_CONFIG ===== \n");
+            vota_printf("===== [BEACON_TX]: COMPLETE_FRAME_CONFIG ===== \n");
         #endif
 
         return;
@@ -207,7 +207,7 @@ static void beacon_tx_frame_config(uint8_t index)
     else if(index == 0)
     {
         #ifdef DEBUG_BLE_SEND
-            printf_TRILE("\n===== [BEACON_TX]: START_FRAME_CONFIG =====\n");
+            vota_printf("\n===== [BEACON_TX]: START_FRAME_CONFIG =====\n");
         #endif
     }
 
@@ -244,7 +244,7 @@ static void beacon_tx_frame_config(uint8_t index)
     beacon_frame_send.minor.high_byte = calculate_crc8(config_value);
 
     #ifdef DEBUG_BLE_SEND
-        printf_TRILE(">>> [BEACON_TX]: SENDING INDEX %d | CMD: 0x%02X 0x%02X | VAL: 0x%02X\n", 
+        vota_printf(">>> [BEACON_TX]: SENDING INDEX %d | CMD: 0x%02X 0x%02X | VAL: 0x%02X\n", 
                 index, beacon_frame_send.major.cmd_id, beacon_frame_send.major.cmd_pos, config_value);
     #endif
 
@@ -286,14 +286,14 @@ static void beacon_tx_frame_state(uint8_t index)
         flag.ble.request.cmd    = 0xFF;
 
         #ifdef DEBUG_BLE_SEND
-            printf_TRILE("===== [BEACON_TX] COMPLETE_FRAME_STATE ===== \n");
+            vota_printf("===== [BEACON_TX] COMPLETE_FRAME_STATE ===== \n");
         #endif
         return;
     }
     else if(index == 0)
     {
         #ifdef DEBUG_BLE_SEND
-            printf_TRILE("\n===== [BEACON_TX]: START_FRAME_STATE ===== \n");
+            vota_printf("\n===== [BEACON_TX]: START_FRAME_STATE ===== \n");
         #endif
     }
 
@@ -307,7 +307,7 @@ static void beacon_tx_frame_state(uint8_t index)
     beacon_frame_send.minor.high_byte = calculate_crc8(0xFF);
 
     #ifdef DEBUG_BLE_SEND
-        printf_TRILE(">>> [BEACON_TX]: SENDING INDEX %d | CMD: 0x%02X 0x%02X | VAL: 0x%02X\n", 
+        vota_printf(">>> [BEACON_TX]: SENDING INDEX %d | CMD: 0x%02X 0x%02X | VAL: 0x%02X\n", 
                 index, cmd->high_byte, cmd->low_byte, 0xFF);
     #endif
 
@@ -340,14 +340,14 @@ static void beacon_tx_frame_id(uint8_t index)
         flag.ble.request.cmd    = 0xFF;
 
         #ifdef DEBUG_BLE_SEND
-            printf_TRILE("===== [BEACON_TX]: COMPLETE_FRAME_ID ===== \n");
+            vota_printf("===== [BEACON_TX]: COMPLETE_FRAME_ID ===== \n");
         #endif
         return;
     }
     else if(index == 0)
     {
         #ifdef DEBUG_BLE_SEND
-            printf_TRILE("\n===== [BEACON_TX]: START_FRAME_ID =====\n");
+            vota_printf("\n===== [BEACON_TX]: START_FRAME_ID =====\n");
         #endif
     }
 
@@ -363,7 +363,7 @@ static void beacon_tx_frame_id(uint8_t index)
     beacon_frame_send.minor.high_byte = calculate_crc8(id_value);
 
     #ifdef DEBUG_BLE_SEND
-        printf_TRILE(">>> [BEACON_TX]: SENDING INDEX %d | CMD: 0x%02X 0x%02X | VAL: 0x%02X\n", 
+        vota_printf(">>> [BEACON_TX]: SENDING INDEX %d | CMD: 0x%02X 0x%02X | VAL: 0x%02X\n", 
                 index, cmd->high_byte, cmd->low_byte, id_value);
     #endif
 

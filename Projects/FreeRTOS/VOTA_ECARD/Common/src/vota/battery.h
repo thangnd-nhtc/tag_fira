@@ -1,7 +1,7 @@
 #ifndef BATTERY_H__
 #define BATTERY_H__
 
-#include "define_TRILE.h"
+#include "tag_config.h"
 
 #if (DEVICE == VOTA_ECARD)
 

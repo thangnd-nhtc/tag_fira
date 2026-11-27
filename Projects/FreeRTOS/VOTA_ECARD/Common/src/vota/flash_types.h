@@ -3,7 +3,7 @@
 
 #include "uwb_types.h"    // Used struct dwt_config_hex_t
 #include "timer_types.h"  // Used struct TIMER 
-#include "define_TRILE.h" // Used SERIAL_ID_TAG
+#include "tag_config.h" // Used SERIAL_ID_TAG
 
 //***********************************
 

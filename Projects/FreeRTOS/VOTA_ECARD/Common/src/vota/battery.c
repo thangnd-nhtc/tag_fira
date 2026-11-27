@@ -1,4 +1,4 @@
-#include "define_TRILE.h"
+#include "tag_config.h"
 
 #if (DEVICE == VOTA_ECARD)
 
@@ -43,7 +43,7 @@ void batt_saadc_init(void)
     saadc_config.resolution = NRF_SAADC_RESOLUTION_12BIT; 
 
     // Initialize the SAADC driver: Configuration struct, Callback function name
-    TRILE_CHECK_ERROR(nrfx_saadc_init(&saadc_config, saadc_callback), "[BATT]: SAADC_DRIVER_INIT", 1, 1);
+    VOTA_CHECK_ERROR(nrfx_saadc_init(&saadc_config, saadc_callback), "[BATT]: SAADC_DRIVER_INIT", 1, 1);
 
     // Configure a single-ended channel
     // By default, this uses Internal Reference (0.6V) and 1/6 Gain
@@ -51,7 +51,7 @@ void batt_saadc_init(void)
     nrf_saadc_channel_config_t channel_config = NRFX_SAADC_DEFAULT_CHANNEL_CONFIG_SE(NRF_SAADC_INPUT_AIN0);
 
     // Initialize SAADC channel 0 with the defined configuration
-    TRILE_CHECK_ERROR(nrfx_saadc_channel_init(0, &channel_config), "[BATT]: SAADC_CHANEL_INIT", 1, 0);
+    VOTA_CHECK_ERROR(nrfx_saadc_channel_init(0, &channel_config), "[BATT]: SAADC_CHANEL_INIT", 1, 0);
 }
 
 
@@ -139,7 +139,7 @@ static bool batt_alert_monitor(void)
         LED1_OFF();
         LED2_OFF();
 
-        printf_TRILE("\n\n>>> [BATT]   : CRITICAL: ENTERING SHUTDOWN MODE"); 
+        vota_printf("\n\n>>> [BATT]   : CRITICAL: ENTERING SHUTDOWN MODE"); 
         return false; 
     }
 
@@ -157,7 +157,7 @@ static bool batt_alert_monitor(void)
             LED2_ON();
         }
 
-        printf_TRILE("\n\n>>> [BATT]   : WARNING BATTERY LOW %d", m_batt.cnt.alert);
+        vota_printf("\n\n>>> [BATT]   : WARNING BATTERY LOW %d", m_batt.cnt.alert);
 
         if(m_batt.percent_ref != 0)
         {
@@ -256,12 +256,12 @@ void batt_timer_task(uint16_t timer_int_ms)
 
         if(flag.state.airplan)
         {
-               printf_TRILE("\n>>> [SYSTEM]: BATT: %-3d | BATT_REAL: %-3d | V_PIN: %.3f\n", 
+               vota_printf("\n>>> [SYSTEM]: BATT: %-3d | BATT_REAL: %-3d | V_PIN: %.3f\n", 
                tx_tag.Data.TAG.Battery, 
                m_batt.percent, 
                m_batt.v_batt);
 
-               printf_TRILE(">>> [SYSTEM]: HYS_INC: %lu | HYS_DEC: %lu | HYS_HEALTH: %lu\n",
+               vota_printf(">>> [SYSTEM]: HYS_INC: %lu | HYS_DEC: %lu | HYS_HEALTH: %lu\n",
                hys.accumulator_inc, 
                hys.accumulator_dec, 
                hys.accumulator_health_factor);
