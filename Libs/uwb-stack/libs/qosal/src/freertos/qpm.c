@@ -23,14 +23,17 @@ bool qpm_sleep_state_is_active(enum qpm_sleep_state state, uint8_t substate_id)
 	return false;
 }
 
+static bool s_qpm_lpm_enabled = false;
+
 enum qerr qpm_set_low_power_mode(bool enabled)
 {
-	return QERR_ENOTSUP;
+	s_qpm_lpm_enabled = enabled;
+	return QERR_SUCCESS;
 }
 
 bool qpm_get_low_power_mode(void)
 {
-	return false;
+	return s_qpm_lpm_enabled;
 }
 
 enum qerr qpm_get_min_inactivity_s4(uint32_t *time_ms)

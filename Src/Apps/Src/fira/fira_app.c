@@ -446,6 +446,10 @@ static error_e fira_app_process_init(bool controller, void const *arg)
 
     /* Set local short address. */
     uwbmac_set_short_addr(uwbmac_ctx, fira_param->session.short_addr);
+    if (!controller)
+    {
+        (void)uwbmac_set_low_power_mode(uwbmac_ctx, true);
+    }
     /* Register report cb. */
     r = fira_helper_open(&fira_ctx, uwbmac_ctx, &fira_helper_ntfs_cb, "endless", 0, &output_result);
     if (r != QERR_SUCCESS)

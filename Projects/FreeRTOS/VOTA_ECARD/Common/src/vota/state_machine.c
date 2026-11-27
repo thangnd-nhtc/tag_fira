@@ -426,6 +426,13 @@ void handle_State_Loop()
                     scan_ble_request_init();
                 }
             }
+            else if (REF_STATE == STATE_FIRA)
+            {
+                if (flag.ble.scan.state != SCAN_FIRA)
+                {
+                    scan_ble_fira_init();
+                }
+            }
             else if (flag.ble.scan.state != SCAN_DEFAULT)
             {
                 scan_ble_default_init();

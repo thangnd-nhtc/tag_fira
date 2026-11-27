@@ -34,6 +34,7 @@ typedef enum {
 
     SCAN_DEFAULT = 0,
     SCAN_REQUEST,
+    SCAN_FIRA,
 
 } scan_state_t;
 
@@ -45,6 +46,7 @@ void ble_stack_init(void);
 
 void scan_ble_default_init(void);
 void scan_ble_request_init(void);
+void scan_ble_fira_init(void);
 
 void ble_scan_control(bool enable);
 

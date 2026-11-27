@@ -38,7 +38,7 @@
 #define VOTA_TEST_ALWAYS_FIRA    0
 
 /* Interleave UL-TDoA TX while running FiRa 2.0 RESPF in STATE_FIRA (1 = enable, 0 = FiRa only) */
-#define FIRA_UL_TDOA_ENABLE      1
+#define FIRA_UL_TDOA_ENABLE      0
 #define FIRA_UL_TDOA_INTERVAL_MS 5000
 #define FIRA_TIMEOUT_MS          25000
 

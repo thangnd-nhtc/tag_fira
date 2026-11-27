@@ -47,6 +47,11 @@ void fira_vota_on_ranging_round_done(bool ok)
     }
 }
 
+bool fira_is_ul_tx_due(void)
+{
+    return s_fira_ul_tx_due;
+}
+
 void fira_state_reset_retries(void)
 {
     s_fira_enter_retries    = 0;

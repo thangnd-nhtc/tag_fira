@@ -313,6 +313,35 @@ void scan_ble_request_init(void)
     ble_scan_control(1);
 }
 
+/**
+ * @brief  Initializes low-duty-cycle BLE scanning during STATE_FIRA (25ms / 1000ms = 2.5%).
+ */
+void scan_ble_fira_init(void)
+{
+    ble_scan_control(0);
+
+    nrf_ble_scan_init_t init_scan;
+    memset(&init_scan, 0, sizeof(init_scan));
+
+    static ble_gap_scan_params_t m_scan_param =
+    {
+        .active        = 0,
+        .interval      = MSEC_TO_UNITS(1000, UNIT_0_625_MS),
+        .window        = MSEC_TO_UNITS(25, UNIT_0_625_MS),
+        .filter_policy = BLE_GAP_SCAN_FP_ACCEPT_ALL,
+        .timeout       = 0,
+    };
+
+    init_scan.connect_if_match = false;
+    init_scan.p_scan_param     = &m_scan_param;
+    init_scan.conn_cfg_tag     = APP_BLE_CONN_CFG_TAG;
+
+    VOTA_CHECK_ERROR(nrf_ble_scan_init(&m_scan, &init_scan, scan_evt_handler), "[BLE_SCAN]: FIRA_INIT", 1, 0);
+
+    flag.ble.scan.state = SCAN_FIRA;
+    ble_scan_control(1);
+}
+
 void ble_ready_for_ota()
 {
     ble_scan_control(0);

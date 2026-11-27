@@ -174,9 +174,13 @@ static void vota_main_task(void *pvParameters)
         {
             wait_ms = 5U;
         }
-        else if (flag.ble.ack || REF_STATE == STATE_FIRA)
+        else if (flag.ble.ack || (REF_STATE == STATE_FIRA && fira_is_ul_tx_due()))
         {
             wait_ms = 20U;
+        }
+        else if (REF_STATE == STATE_FIRA)
+        {
+            wait_ms = 250U;
         }
         else if (REF_STATE == STATE_AIRPLAN || REF_STATE == STATE_ECO)
         {

@@ -70,11 +70,12 @@ extern uint16_t time_out_stop_uwb;
 void handle_TwrState();
 void handle_FiraState(void);
 void fira_state_reset_retries(void);
+bool fira_is_ul_tx_due(void);
 
 #define VOTA_FIRA_BASE_SESSION_ID    42U
 #define VOTA_FIRA_MAX_SESSIONS_PROTO 8U
 #define VOTA_FIRA_MAX_SLOTS_PER_SESS 8U
-#define VOTA_FIRA_BLOCK_DURATION_MS  1000U
+#define VOTA_FIRA_BLOCK_DURATION_MS  500U
 
 void vota_fira_set_assigned_slot(uint32_t session_id, uint16_t short_addr);
 void vota_fira_set_assigned_slot_ex(uint32_t session_id, uint16_t short_addr, uint32_t block_duration_ms);
