@@ -16,12 +16,16 @@
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "fira_app_config.h"
 #include "fira_default_params.h"
 #include "reporter.h"
 #include "uwbmac/uwbmac.h"
 #include "uwbmac/fira_helper.h"
+#include "l1_config_key_access.h"
+#include "l1_config_getter.h"
 #include "common_fira.h"
 #include "task_signal.h"
 #include "HAL_error.h"
@@ -31,6 +35,8 @@
 #include "uwb_convert.h"
 #include "uwb_translate.h"
 #include "boards.h"
+#include "FreeRTOS.h"
+#include "task.h"
 #if CONFIG_LOG
 #include "SEGGER_RTT.h"
 #endif
@@ -63,6 +69,59 @@ static void fira_buf_append(struct string_measurement *buf, int *pos, const char
 
 static uint32_t session_id = 42;
 static uint32_t session_handle = 0;
+static uint32_t s_session2_id = 0;
+static uint32_t s_session2_handle = 0;
+static bool s_session2_inited = false;
+static bool s_session1_active = false;
+static bool s_session2_active = false;
+/* Dual-Base 10-Day Ultra-Low-Power Modes:
+ *  0 = BOOT_S1        : Lock S42 first (2 good rounds) before starting S52
+ *  1 = CONCURRENT     : Both S42 & S52 stay ACTIVE concurrently via MAC_SESSION_SCHEDULER_ID_FAIR (ZERO restarts = ~1.1mA!)
+ *  2 = SINGLE_S1      : Only Base 1 online; S42 stays permanently locked, probe S52 once every 15..30s
+ *  3 = SINGLE_S2      : Only Base 2 online; S52 stays permanently locked, probe S42 once every 15..30s
+ *  4 = PROBE_S2_SOLO  : One-shot 650ms solo check to distinguish "Base 2 OFF" vs "HW needs sparse TDM"
+ *  5 = SPARSE_ASSIST  : Hardware fallback if Controlee serializes timebase: 18 rounds (9s) stationary / 6 rounds (3s) moving + JIT sleep
+ *  6 = JIT_SLEEP      : Both sessions stopped in 15uA Deep Sleep until 26ms before target Base's RCM */
+enum dual_ulp_mode_e
+{
+    DUAL_MODE_BOOT_S1       = 0U,
+    DUAL_MODE_CONCURRENT    = 1U,
+    DUAL_MODE_SINGLE_S1     = 2U,
+    DUAL_MODE_SINGLE_S2     = 3U,
+    DUAL_MODE_PROBE_S2_SOLO = 4U,
+    DUAL_MODE_SPARSE_ASSIST = 5U,
+    DUAL_MODE_JIT_SLEEP     = 6U,
+};
+
+static uint8_t s_dual_mode = DUAL_MODE_BOOT_S1;
+static uint8_t s_active_dual_slot = 1U;
+static uint8_t s_jit_target_slot = 2U;
+static TickType_t s_jit_wake_tick = 0;
+static volatile bool s_dual_switch_req = false;
+static volatile bool s_dual_motion_hint = false;
+static bool s_conc_verified = false;
+static bool s_conc_reverse_tried = false;
+static bool s_hw_needs_tdm = false;
+static volatile uint8_t s_conc_s1_ok = 0U;
+static volatile uint8_t s_conc_s2_ok = 0U;
+static TickType_t s_mode_enter_tick = 0;
+static TickType_t s_last_offline_probe_tick = 0;
+static uint8_t s_slot_good_rounds = 0U;
+static uint8_t s_s1_fail_backoff = 0U;
+static uint8_t s_s2_fail_backoff = 0U;
+static volatile bool s_session1_first_ok = false;
+static volatile TickType_t s_last_s1_ok_tick = 0;
+static volatile TickType_t s_last_s2_ok_tick = 0;
+static volatile TickType_t s_uwb_motion_until_tick = 0;
+static int32_t s_last_s1_dist_cm = -1;
+static int32_t s_last_s2_dist_cm = -1;
+static volatile bool s_s1_tick_valid = false;
+static volatile bool s_s2_tick_valid = false;
+static TickType_t s_fira_start_tick = 0;
+static uint8_t s_s1_miss_streak = 0;
+static uint8_t s_s2_miss_streak = 0;
+static bool s_session1_stopped = false;
+static bool s_session2_stopped = false;
 static bool started = false;
 static uint8_t s_consec_rx_miss = 0;
 static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *results, void *user_data);
@@ -421,6 +480,38 @@ static error_e fira_app_process_init(bool controller, void const *arg)
     struct fbs_session_init_rsp rsp;
 
     session_id = fira_param->session_id;
+    s_session2_handle = 0;
+    s_session2_inited = false;
+    s_session1_active = false;
+    s_session2_active = false;
+    s_dual_mode = DUAL_MODE_BOOT_S1;
+    s_active_dual_slot = 1U;
+    s_jit_target_slot = 2U;
+    s_jit_wake_tick = 0;
+    s_dual_switch_req = false;
+    s_dual_motion_hint = false;
+    s_conc_verified = false;
+    s_conc_reverse_tried = false;
+    s_hw_needs_tdm = false;
+    s_conc_s1_ok = 0U;
+    s_conc_s2_ok = 0U;
+    s_mode_enter_tick = 0;
+    s_last_offline_probe_tick = 0;
+    s_slot_good_rounds = 0U;
+    s_s1_fail_backoff = 0U;
+    s_s2_fail_backoff = 0U;
+    s_session1_first_ok = false;
+    s_last_s1_ok_tick = 0;
+    s_last_s2_ok_tick = 0;
+    s_uwb_motion_until_tick = 0;
+    s_last_s1_dist_cm = -1;
+    s_last_s2_dist_cm = -1;
+    s_s1_tick_valid = false;
+    s_s2_tick_valid = false;
+    s_s1_miss_streak = 0;
+    s_s2_miss_streak = 0;
+    s_session1_stopped = false;
+    s_session2_stopped = false;
     s_consec_rx_miss = 0;
     uint16_t string_len = STR_SIZE * (controller ? fira_param->controlees_params.n_controlees : 1);
 
@@ -448,10 +539,20 @@ static error_e fira_app_process_init(bool controller, void const *arg)
     uwbmac_set_short_addr(uwbmac_ctx, fira_param->session.short_addr);
     if (!controller)
     {
+        /* Enable MAC_SESSION_SCHEDULER_ID_FAIR (1) so fbs_scheduler_fair_ops serves S42 (+0ms) and S52 (+250ms)
+         * concurrently without strict-priority starvation, only writing L1 config if not already set to 1! */
+        uint8_t sched_id = 0U;
+        l1_config_read_mac_session_scheduler_id(&sched_id);
+        if (sched_id != 1U)
+        {
+            uint8_t fair_id = 1U;
+            (void)l1_config_store_key("experimental.mac.session_scheduler.id", &fair_id, sizeof(fair_id));
+        }
         (void)uwbmac_set_low_power_mode(uwbmac_ctx, true);
     }
-    /* Register report cb. */
-    r = fira_helper_open(&fira_ctx, uwbmac_ctx, &fira_helper_ntfs_cb, "endless", 0, &output_result);
+    /* Register report cb & prefer "on_demand" scheduler for multi-session Deep-Sleep aggregation (fallback to "endless"). */
+    const char *sched_name = (!controller && s_session2_id > 0U && s_session2_id != session_id) ? "on_demand" : "endless";
+    r = fira_helper_open(&fira_ctx, uwbmac_ctx, &fira_helper_ntfs_cb, sched_name, 0, &output_result);
     if (r != QERR_SUCCESS)
     {
         reporter_instance.print("fira_helper_open failed", strlen("fira_helper_open failed"));
@@ -463,6 +564,15 @@ static error_e fira_app_process_init(bool controller, void const *arg)
 
     /* Set fira scheduler. */
     r = fira_helper_set_scheduler(&fira_ctx);
+    if (r != QERR_SUCCESS && strcmp(sched_name, "endless") != 0)
+    {
+        fira_helper_close(&fira_ctx);
+        r = fira_helper_open(&fira_ctx, uwbmac_ctx, &fira_helper_ntfs_cb, "endless", 0, &output_result);
+        if (r == QERR_SUCCESS)
+        {
+            r = fira_helper_set_scheduler(&fira_ctx);
+        }
+    }
     if (r != QERR_SUCCESS)
     {
         reporter_instance.print("fira_helper_set_scheduler failed", strlen("fira_helper_set_scheduler failed"));
@@ -494,6 +604,12 @@ static error_e fira_app_process_init(bool controller, void const *arg)
     }
     session_handle = rsp.session_handle;
 
+    /* Equal fair-scheduler weight (priority 50) across S42 and S52 so neither starves the other */
+    if (!controller)
+    {
+        fira_param->session.priority = 50U;
+    }
+
     /* Set session parameters. */
     r = fira_set_session_parameters(&fira_ctx, session_handle, &fira_param->session);
     if (r != QERR_SUCCESS)
@@ -518,6 +634,26 @@ static error_e fira_app_process_init(bool controller, void const *arg)
                 SEGGER_RTT_printf(0, "[FIRA] fira_helper_add_controlee failed r=%d\r\n", r);
 #endif
                 goto err_deinit_session;
+            }
+        }
+    }
+    else if (s_session2_id > 0U && s_session2_id != session_id)
+    {
+        /* Optional Dual-Base Controlee: initialize 2nd session (e.g. SID 52..55 for Base 2) with equal priority (50)
+         * and start it concurrently once Session 1 is time-locked onto Base 1! */
+        struct fbs_session_init_rsp rsp2;
+        struct session_parameters sess2_params = fira_param->session;
+        sess2_params.priority = 50U;
+        if (fira_helper_init_session(&fira_ctx, s_session2_id, QUWBS_FBS_SESSION_TYPE_RANGING_NO_IN_BAND_DATA, &rsp2) == QERR_SUCCESS)
+        {
+            if (fira_set_session_parameters(&fira_ctx, rsp2.session_handle, &sess2_params) == QERR_SUCCESS)
+            {
+                s_session2_handle = rsp2.session_handle;
+                s_session2_inited = true;
+            }
+            else
+            {
+                (void)fira_helper_deinit_session(&fira_ctx, rsp2.session_handle);
             }
         }
     }
@@ -558,7 +694,8 @@ static void fira_app_process_start(void)
         return;
     }
 
-    /* Start session. */
+    /* Start primary session first; s_session2_handle is started from task context via
+     * fira_vota_poll_dual_session() as soon as Session 1 locks (or after 1200ms fallback). */
     r = fira_helper_start_session(&fira_ctx, session_handle);
 #if CONFIG_LOG
     SEGGER_RTT_printf(0, "[FIRA] fira_helper_start_session(h=%u) r=%d\r\n", (unsigned)session_handle, r);
@@ -568,6 +705,11 @@ static void fira_app_process_start(void)
         reporter_instance.print("fira_helper_start_session failed", strlen("fira_helper_start_session failed"));
         return;
     }
+    s_session1_active = true;
+    s_dual_mode = DUAL_MODE_BOOT_S1;
+    s_active_dual_slot = 1U;
+    s_fira_start_tick = xTaskGetTickCount();
+    s_mode_enter_tick = s_fira_start_tick;
     started = true;
 }
 
@@ -585,12 +727,28 @@ static error_e fira_app_process_terminate(void)
             /* Stop the MAC. */
             uwbmac_stop(uwbmac_ctx);
 
-            /* Stop session (always continue teardown even on non-zero return). */
-            r = fira_helper_stop_session(&fira_ctx, session_handle);
-            if (r != QERR_SUCCESS)
+            if (s_session2_inited)
             {
-                reporter_instance.print("fira_helper_stop_session failed", strlen("fira_helper_stop_session failed"));
-                ret = _ERR;
+                if (s_session2_active)
+                {
+                    (void)fira_helper_stop_session(&fira_ctx, s_session2_handle);
+                }
+                (void)fira_helper_deinit_session(&fira_ctx, s_session2_handle);
+                s_session2_handle = 0U;
+                s_session2_inited = false;
+                s_session2_active = false;
+            }
+
+            /* Stop session 1 if currently active */
+            if (s_session1_active)
+            {
+                r = fira_helper_stop_session(&fira_ctx, session_handle);
+                s_session1_active = false;
+                if (r != QERR_SUCCESS)
+                {
+                    reporter_instance.print("fira_helper_stop_session failed", strlen("fira_helper_stop_session failed"));
+                    ret = _ERR;
+                }
             }
 
             /* Uninit session. */
@@ -890,9 +1048,83 @@ static char *fira_range_diagnostics_ntf_frame_status_to_string(uint8_t frame_sta
 static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *results, void *user_data)
 {
     bool round_ok = (results->n_measurements > 0 && results->measurements[0].status == 0);
+    bool is_sess2 = (s_session2_inited && results->info != NULL && results->info->session_handle == s_session2_handle);
+    TickType_t now_tick = xTaskGetTickCount();
     if (round_ok)
     {
+        int32_t cur_dist_cm = (int32_t)results->measurements[0].distance_cm;
         s_consec_rx_miss = 0;
+        if (is_sess2)
+        {
+            if (cur_dist_cm > 0 && s_last_s2_dist_cm > 0 && abs(cur_dist_cm - s_last_s2_dist_cm) >= 10)
+            {
+                s_uwb_motion_until_tick = now_tick + pdMS_TO_TICKS(4500U);
+            }
+            if (cur_dist_cm > 0) s_last_s2_dist_cm = cur_dist_cm;
+            bool dyn_now = s_dual_motion_hint || ((int32_t)(s_uwb_motion_until_tick - now_tick) > 0);
+            s_s2_miss_streak = 0;
+            s_s2_fail_backoff = 0U;
+            s_last_s2_ok_tick = now_tick;
+            s_s2_tick_valid = true;
+            if (s_conc_s2_ok < 255U) s_conc_s2_ok++;
+            if (s_session2_inited)
+            {
+                if (s_dual_mode == DUAL_MODE_PROBE_S2_SOLO)
+                {
+                    s_dual_switch_req = true;
+                }
+                else if (s_dual_mode == DUAL_MODE_SPARSE_ASSIST && s_active_dual_slot == 2U)
+                {
+                    if (s_slot_good_rounds < 255U) s_slot_good_rounds++;
+                    uint8_t target_s2 = (s_s1_fail_backoff > 0U)
+                        ? (uint8_t)((dyn_now ? 2U : 16U) + s_s1_fail_backoff * 4U)
+                        : 1U;
+                    if (s_slot_good_rounds >= target_s2)
+                    {
+                        s_dual_switch_req = true;
+                    }
+                }
+            }
+        }
+        else
+        {
+            if (cur_dist_cm > 0 && s_last_s1_dist_cm > 0 && abs(cur_dist_cm - s_last_s1_dist_cm) >= 10)
+            {
+                s_uwb_motion_until_tick = now_tick + pdMS_TO_TICKS(4500U);
+            }
+            if (cur_dist_cm > 0) s_last_s1_dist_cm = cur_dist_cm;
+            bool dyn_now = s_dual_motion_hint || ((int32_t)(s_uwb_motion_until_tick - now_tick) > 0);
+            s_s1_miss_streak = 0;
+            s_s1_fail_backoff = 0U;
+            s_session1_first_ok = true;
+            s_last_s1_ok_tick = now_tick;
+            s_s1_tick_valid = true;
+            if (s_conc_s1_ok < 255U) s_conc_s1_ok++;
+            if (s_session2_inited)
+            {
+                if (s_dual_mode == DUAL_MODE_BOOT_S1)
+                {
+                    if (s_slot_good_rounds < 255U) s_slot_good_rounds++;
+                    if (s_slot_good_rounds >= 2U)
+                    {
+                        /* S42 is now tightly time-locked to Base 1; wake task to start S52 concurrently WITHOUT stopping S42! */
+                        s_dual_switch_req = true;
+                    }
+                }
+                else if (s_dual_mode == DUAL_MODE_SPARSE_ASSIST && s_active_dual_slot == 1U)
+                {
+                    if (s_slot_good_rounds < 255U) s_slot_good_rounds++;
+                    /* Ultra-Sparse when stationary (18 rounds = 9.0s -> ~10 days battery!),
+                     * but instant 2-round (1.0s) fast Dual-Base updates the moment UWB ToF (>=10cm) or LIS2 detects motion! */
+                    uint8_t base_burst = dyn_now ? 2U : 18U;
+                    uint8_t target_s1 = (uint8_t)(base_burst + s_s2_fail_backoff * 6U);
+                    if (s_slot_good_rounds >= target_s1)
+                    {
+                        s_dual_switch_req = true;
+                    }
+                }
+            }
+        }
 #if FIRA_DEBUG_LED
         bsp_board_led_invert(0);
         bsp_board_led_off(1);
@@ -903,6 +1135,14 @@ static void fira_session_info_ntf_twr_cb(const struct fira_twr_ranging_results *
         if (s_consec_rx_miss < 255U)
         {
             s_consec_rx_miss++;
+        }
+        if (is_sess2)
+        {
+            if (s_s2_miss_streak < 255U) s_s2_miss_streak++;
+        }
+        else
+        {
+            if (s_s1_miss_streak < 255U) s_s1_miss_streak++;
         }
 #if FIRA_DEBUG_LED
         /* Only light LED_ERROR (Green LED_2) after >=4 consecutive missed rounds;
@@ -1064,10 +1304,29 @@ static void fira_session_status_ntf_cb(const struct fira_session_status_ntf_cont
 #else
     (void)user_data;
 #endif
-    if (status->state == QUWBS_FBS_SESSION_STATE_IDLE &&
-        status->reason_code == QUWBS_FBS_REASON_CODE_SESSION_STOPPED_DUE_TO_INBAND_SIGNAL)
+    if (status->state == QUWBS_FBS_SESSION_STATE_IDLE)
     {
-        fira_vota_on_session_stopped();
+        if (s_session2_inited && status->session_handle == s_session2_handle)
+        {
+            s_session2_active = false;
+            if (status->reason_code == QUWBS_FBS_REASON_CODE_SESSION_STOPPED_DUE_TO_INBAND_SIGNAL && s_session1_stopped)
+            {
+                s_session2_stopped = true;
+                fira_vota_on_session_stopped();
+            }
+        }
+        else if (status->session_handle == session_handle)
+        {
+            s_session1_active = false;
+            if (status->reason_code == QUWBS_FBS_REASON_CODE_SESSION_STOPPED_DUE_TO_INBAND_SIGNAL)
+            {
+                s_session1_stopped = true;
+                if (!s_session2_inited || !s_session2_active || s_session2_stopped)
+                {
+                    fira_vota_on_session_stopped();
+                }
+            }
+        }
     }
 }
 
@@ -1136,12 +1395,13 @@ void fira_helper_controlee(const void *arg)
     fira_app(false, (void *)get_fira_config());
 }
 
-bool fira_vota_start_ex(uint32_t session_id, uint16_t short_addr, uint32_t block_duration_ms, bool one_to_many)
+bool fira_vota_start_dual(uint32_t session1_id, uint32_t session2_id, uint16_t short_addr, uint32_t block_duration_ms, bool one_to_many)
 {
     fira_set_default_params(false);
     fira_param_t *cfg = get_fira_config();
     cfg->app_type = FIRA_APP_RESPF;
-    cfg->session_id = session_id;
+    cfg->session_id = session1_id;
+    s_session2_id = session2_id;
     cfg->session.short_addr = short_addr;
     if (block_duration_ms > 0U)
     {
@@ -1160,7 +1420,13 @@ bool fira_vota_start_ex(uint32_t session_id, uint16_t short_addr, uint32_t block
         }
         fira_terminate();
     }
+    s_session2_id = 0U;
     return false;
+}
+
+bool fira_vota_start_ex(uint32_t session_id_arg, uint16_t short_addr, uint32_t block_duration_ms, bool one_to_many)
+{
+    return fira_vota_start_dual(session_id_arg, 0U, short_addr, block_duration_ms, one_to_many);
 }
 
 bool fira_vota_start(void)
@@ -1169,6 +1435,500 @@ bool fira_vota_start(void)
                               FIRA_DEFAULT_CONTROLLEE_SHORT_ADDR,
                               FIRA_DEFAULT_BLOCK_DURATION_MS,
                               false);
+}
+
+static uint32_t fira_ticks_to_ms(TickType_t ticks)
+{
+    return (uint32_t)(((uint64_t)ticks * 1000ULL) / configTICK_RATE_HZ);
+}
+
+/* Compute Just-In-Time (JIT) Deep-Sleep delay (in ms) until ~28ms before target Base's next RCM:
+ * SESSION_INFO_NTF fires at the end of the 50ms ranging round (25 slots * 2ms);
+ * waking 82ms before next expected NTF (= 32ms before RCM, minus ~6ms crystal/start overhead = 26ms pre-RCM guard)
+ * lets QM33110 sleep at 15uA instead of burning 38mA in continuous cold RX scan! */
+static uint32_t fira_compute_jit_sleep_ms(bool tick_valid, TickType_t last_ok_tick, TickType_t now_tick, uint32_t blk_ms)
+{
+    const uint32_t lead_before_ntf_ms = 82U;
+    if (!tick_valid || blk_ms < 200U || blk_ms <= (lead_before_ntf_ms + 20U))
+    {
+        return 0U;
+    }
+    uint32_t since_ok_ms = fira_ticks_to_ms(now_tick - last_ok_tick);
+    if (since_ok_ms > (blk_ms * 10U))
+    {
+        return 0U;
+    }
+    uint32_t target_ntf_ms = blk_ms;
+    while (target_ntf_ms < (since_ok_ms + lead_before_ntf_ms))
+    {
+        target_ntf_ms += blk_ms;
+    }
+    uint32_t sleep_ms = target_ntf_ms - lead_before_ntf_ms - since_ok_ms;
+    if (sleep_ms < 14U || sleep_ms > (blk_ms + 40U))
+    {
+        return 0U;
+    }
+    return sleep_ms;
+}
+
+bool fira_vota_needs_immediate_poll(void)
+{
+    return s_dual_switch_req;
+}
+
+uint32_t fira_vota_poll_dual_session(bool is_moving)
+{
+    s_dual_motion_hint = is_moving;
+    if (!started || !s_session2_inited)
+    {
+        return 1000U;
+    }
+
+    uint32_t blk_ms = get_fira_config()->session.block_duration_ms;
+    if (blk_ms < 200U) blk_ms = 500U;
+    TickType_t now_tick = xTaskGetTickCount();
+
+    /* ------------------------------------------------------------------
+     * Mode 0: BOOT_S1 — Let S42 lock onto Base 1 first, then start S52
+     * CONCURRENTLY without stopping S42!
+     * ------------------------------------------------------------------ */
+    if (s_dual_mode == DUAL_MODE_BOOT_S1)
+    {
+        uint32_t boot_ms = fira_ticks_to_ms(now_tick - s_mode_enter_tick);
+        if (s_dual_switch_req || s_slot_good_rounds >= 2U)
+        {
+            s_dual_switch_req = false;
+            s_slot_good_rounds = 0U;
+            s_conc_s1_ok = 0U;
+            s_conc_s2_ok = 0U;
+            if (fira_helper_start_session(&fira_ctx, s_session2_handle) == QERR_SUCCESS)
+            {
+                s_session2_active = true;
+                s_dual_mode = DUAL_MODE_CONCURRENT;
+                s_mode_enter_tick = xTaskGetTickCount();
+                return blk_ms + 150U;
+            }
+        }
+        else if (boot_ms >= (blk_ms * 2U + 220U))
+        {
+            /* Base 1 did not respond within ~1.22s -> stop S42 so it doesn't cold-scan, and lock onto Base 2! */
+            if (s_session1_active)
+            {
+                (void)fira_helper_stop_session(&fira_ctx, session_handle);
+                s_session1_active = false;
+            }
+            s_s1_fail_backoff = 1U;
+            if (fira_helper_start_session(&fira_ctx, s_session2_handle) == QERR_SUCCESS)
+            {
+                s_session2_active = true;
+                s_dual_mode = DUAL_MODE_SINGLE_S2;
+                s_mode_enter_tick = xTaskGetTickCount();
+                s_last_offline_probe_tick = s_mode_enter_tick;
+                return blk_ms + 200U;
+            }
+        }
+        return 300U;
+    }
+
+    /* ------------------------------------------------------------------
+     * Mode 1: CONCURRENT — Both S42 (+0ms) & S52 (+250ms) stay ACTIVE in
+     * uwbmac Fair Scheduler with ZERO stop/start calls (~1.1mA = 10 days!)
+     * ------------------------------------------------------------------ */
+    if (s_dual_mode == DUAL_MODE_CONCURRENT)
+    {
+        s_dual_switch_req = false;
+        if (s_conc_s1_ok >= 1U && s_conc_s2_ok >= 1U)
+        {
+            s_conc_verified = true;
+        }
+
+        if (s_conc_verified)
+        {
+            uint32_t since1_ms = s_s1_tick_valid ? fira_ticks_to_ms(now_tick - s_last_s1_ok_tick) : 99999U;
+            uint32_t since2_ms = s_s2_tick_valid ? fira_ticks_to_ms(now_tick - s_last_s2_ok_tick) : 99999U;
+            uint32_t drop_ms = blk_ms * 4U + 350U;
+
+            if (since1_ms >= drop_ms && since2_ms >= drop_ms)
+            {
+                /* Both Bases went silent simultaneously -> stop S52 and alternate cleanly in BOOT_S1! */
+                if (s_session2_active)
+                {
+                    (void)fira_helper_stop_session(&fira_ctx, s_session2_handle);
+                    s_session2_active = false;
+                }
+                s_conc_verified = false;
+                s_s1_tick_valid = false;
+                s_s2_tick_valid = false;
+                s_slot_good_rounds = 0U;
+                s_dual_mode = DUAL_MODE_BOOT_S1;
+                s_mode_enter_tick = now_tick;
+                return 500U;
+            }
+            if (since2_ms >= drop_ms && since1_ms < drop_ms)
+            {
+                /* Base 2 went offline -> stop ONLY S52 so it cannot cold-scan at 38mA! */
+                if (s_session2_active)
+                {
+                    (void)fira_helper_stop_session(&fira_ctx, s_session2_handle);
+                    s_session2_active = false;
+                }
+                s_s2_tick_valid = false;
+                s_s2_fail_backoff = 1U;
+                s_dual_mode = DUAL_MODE_SINGLE_S1;
+                s_last_offline_probe_tick = now_tick;
+                return 1000U;
+            }
+            if (since1_ms >= drop_ms && since2_ms < drop_ms)
+            {
+                /* Base 1 went offline -> stop ONLY S42 so it cannot cold-scan at 38mA! */
+                if (s_session1_active)
+                {
+                    (void)fira_helper_stop_session(&fira_ctx, session_handle);
+                    s_session1_active = false;
+                }
+                s_s1_tick_valid = false;
+                s_s1_fail_backoff = 1U;
+                s_dual_mode = DUAL_MODE_SINGLE_S2;
+                s_last_offline_probe_tick = now_tick;
+                return 1000U;
+            }
+            /* Both Bases healthy & time-locked -> ZERO restarts, sleep MCU for 1000ms! */
+            return 1000U;
+        }
+
+        uint32_t eval_ms = fira_ticks_to_ms(now_tick - s_mode_enter_tick);
+        if (eval_ms >= (blk_ms * 3U + 250U))
+        {
+            if (s_conc_s1_ok >= 1U && s_conc_s2_ok == 0U)
+            {
+                if (!s_conc_reverse_tried)
+                {
+                    /* Test S52 solo for 1 round to distinguish "Base 2 OFF" vs "Controlee needs warm-lock / TDM" */
+                    if (s_session1_active)
+                    {
+                        (void)fira_helper_stop_session(&fira_ctx, session_handle);
+                        s_session1_active = false;
+                    }
+                    if (!s_session2_active && fira_helper_start_session(&fira_ctx, s_session2_handle) == QERR_SUCCESS)
+                    {
+                        s_session2_active = true;
+                    }
+                    s_conc_s2_ok = 0U;
+                    s_dual_switch_req = false;
+                    s_dual_mode = DUAL_MODE_PROBE_S2_SOLO;
+                    s_mode_enter_tick = xTaskGetTickCount();
+                    return blk_ms + 180U;
+                }
+                /* Both orders tested and only 1 session delivers ok -> switch to 9s Ultra-Sparse Assist! */
+                s_hw_needs_tdm = true;
+                if (s_session2_active)
+                {
+                    (void)fira_helper_stop_session(&fira_ctx, s_session2_handle);
+                    s_session2_active = false;
+                }
+                if (!s_session1_active && fira_helper_start_session(&fira_ctx, session_handle) == QERR_SUCCESS)
+                {
+                    s_session1_active = true;
+                }
+                s_active_dual_slot = 1U;
+                s_slot_good_rounds = 0U;
+                s_dual_mode = DUAL_MODE_SPARSE_ASSIST;
+                s_fira_start_tick = xTaskGetTickCount();
+                return blk_ms + 190U;
+            }
+            else if (s_conc_s1_ok == 0U && s_conc_s2_ok >= 1U)
+            {
+                /* Starting S52 pre-empted S42 -> switch to 9s Ultra-Sparse Assist with S42 primary! */
+                s_hw_needs_tdm = true;
+                if (s_session2_active)
+                {
+                    (void)fira_helper_stop_session(&fira_ctx, s_session2_handle);
+                    s_session2_active = false;
+                }
+                if (!s_session1_active && fira_helper_start_session(&fira_ctx, session_handle) == QERR_SUCCESS)
+                {
+                    s_session1_active = true;
+                }
+                s_active_dual_slot = 1U;
+                s_slot_good_rounds = 0U;
+                s_dual_mode = DUAL_MODE_SPARSE_ASSIST;
+                s_fira_start_tick = xTaskGetTickCount();
+                return blk_ms + 190U;
+            }
+            else
+            {
+                /* Neither delivered ok while concurrent -> test S52 solo or fall back to Sparse Assist! */
+                if (!s_conc_reverse_tried)
+                {
+                    if (s_session1_active)
+                    {
+                        (void)fira_helper_stop_session(&fira_ctx, session_handle);
+                        s_session1_active = false;
+                    }
+                    if (!s_session2_active && fira_helper_start_session(&fira_ctx, s_session2_handle) == QERR_SUCCESS)
+                    {
+                        s_session2_active = true;
+                    }
+                    s_conc_s2_ok = 0U;
+                    s_dual_switch_req = false;
+                    s_dual_mode = DUAL_MODE_PROBE_S2_SOLO;
+                    s_mode_enter_tick = xTaskGetTickCount();
+                    return blk_ms + 180U;
+                }
+                s_hw_needs_tdm = true;
+                if (s_session2_active)
+                {
+                    (void)fira_helper_stop_session(&fira_ctx, s_session2_handle);
+                    s_session2_active = false;
+                }
+                if (!s_session1_active && fira_helper_start_session(&fira_ctx, session_handle) == QERR_SUCCESS)
+                {
+                    s_session1_active = true;
+                }
+                s_active_dual_slot = 1U;
+                s_slot_good_rounds = 0U;
+                s_dual_mode = DUAL_MODE_SPARSE_ASSIST;
+                s_fira_start_tick = xTaskGetTickCount();
+                return blk_ms + 190U;
+            }
+        }
+        return 450U;
+    }
+
+    /* ------------------------------------------------------------------
+     * Mode 4: PROBE_S2_SOLO — 1-round check when S52 didn't answer in Mode 1
+     * ------------------------------------------------------------------ */
+    if (s_dual_mode == DUAL_MODE_PROBE_S2_SOLO)
+    {
+        uint32_t probe_ms = fira_ticks_to_ms(now_tick - s_mode_enter_tick);
+        if (s_dual_switch_req || s_conc_s2_ok >= 1U)
+        {
+            s_dual_switch_req = false;
+            s_conc_reverse_tried = true;
+            /* Base 2 IS alive and S52 is now time-locked! Start S42 alongside S52 to try Concurrent Warm-Lock: */
+            s_conc_s1_ok = 0U;
+            s_conc_s2_ok = 0U;
+            if (!s_session1_active && fira_helper_start_session(&fira_ctx, session_handle) == QERR_SUCCESS)
+            {
+                s_session1_active = true;
+            }
+            s_dual_mode = DUAL_MODE_CONCURRENT;
+            s_mode_enter_tick = xTaskGetTickCount();
+            return blk_ms + 180U;
+        }
+        if (probe_ms >= (blk_ms + 210U))
+        {
+            /* Base 2 is genuinely powered OFF! Stop S52 and keep S42 locked with 0 restarts (probe every 15..30s). */
+            if (s_session2_active)
+            {
+                (void)fira_helper_stop_session(&fira_ctx, s_session2_handle);
+                s_session2_active = false;
+            }
+            s_s2_tick_valid = false;
+            if (s_s2_fail_backoff < 4U) s_s2_fail_backoff++;
+            if (!s_session1_active && fira_helper_start_session(&fira_ctx, session_handle) == QERR_SUCCESS)
+            {
+                s_session1_active = true;
+            }
+            s_dual_mode = DUAL_MODE_SINGLE_S1;
+            s_last_offline_probe_tick = xTaskGetTickCount();
+            return 1000U;
+        }
+        return 250U;
+    }
+
+    /* ------------------------------------------------------------------
+     * Modes 2 & 3: SINGLE_S1 / SINGLE_S2 — One Base online (0 restarts!),
+     * sparse 15..30s check for the offline Base
+     * ------------------------------------------------------------------ */
+    if (s_dual_mode == DUAL_MODE_SINGLE_S1)
+    {
+        uint32_t probe_period_ms = 15000U * (uint32_t)((s_s2_fail_backoff > 1U) ? 2U : 1U);
+        if (fira_ticks_to_ms(now_tick - s_last_offline_probe_tick) >= probe_period_ms)
+        {
+            s_last_offline_probe_tick = now_tick;
+            if (s_hw_needs_tdm)
+            {
+                s_active_dual_slot = 1U;
+                s_dual_switch_req = true;
+                s_dual_mode = DUAL_MODE_SPARSE_ASSIST;
+            }
+            else if (!s_session2_active && fira_helper_start_session(&fira_ctx, s_session2_handle) == QERR_SUCCESS)
+            {
+                s_session2_active = true;
+                s_conc_s1_ok = 1U;
+                s_conc_s2_ok = 0U;
+                s_dual_mode = DUAL_MODE_CONCURRENT;
+                s_mode_enter_tick = now_tick;
+                return blk_ms + 180U;
+            }
+        }
+        return 1000U;
+    }
+
+    if (s_dual_mode == DUAL_MODE_SINGLE_S2)
+    {
+        uint32_t since2_boot_ms = fira_ticks_to_ms(now_tick - s_mode_enter_tick);
+        if (!s_s2_tick_valid && since2_boot_ms >= (blk_ms * 2U + 250U))
+        {
+            /* Neither Base answered yet -> alternate back to S42 */
+            if (s_session2_active)
+            {
+                (void)fira_helper_stop_session(&fira_ctx, s_session2_handle);
+                s_session2_active = false;
+            }
+            if (!s_session1_active && fira_helper_start_session(&fira_ctx, session_handle) == QERR_SUCCESS)
+            {
+                s_session1_active = true;
+            }
+            s_slot_good_rounds = 0U;
+            s_dual_mode = DUAL_MODE_BOOT_S1;
+            s_mode_enter_tick = xTaskGetTickCount();
+            return 500U;
+        }
+        uint32_t probe_period_ms = 15000U * (uint32_t)((s_s1_fail_backoff > 1U) ? 2U : 1U);
+        if (fira_ticks_to_ms(now_tick - s_last_offline_probe_tick) >= probe_period_ms)
+        {
+            s_last_offline_probe_tick = now_tick;
+            if (s_hw_needs_tdm)
+            {
+                s_active_dual_slot = 2U;
+                s_dual_switch_req = true;
+                s_dual_mode = DUAL_MODE_SPARSE_ASSIST;
+            }
+            else if (!s_session1_active && fira_helper_start_session(&fira_ctx, session_handle) == QERR_SUCCESS)
+            {
+                s_session1_active = true;
+                s_conc_s1_ok = 0U;
+                s_conc_s2_ok = 1U;
+                s_dual_mode = DUAL_MODE_CONCURRENT;
+                s_mode_enter_tick = now_tick;
+                return blk_ms + 180U;
+            }
+        }
+        return 1000U;
+    }
+
+    /* ------------------------------------------------------------------
+     * Mode 6: JIT_SLEEP — 15uA Deep-Sleep Handoff for Mode 5 (SPARSE_ASSIST)
+     * ------------------------------------------------------------------ */
+    if (s_dual_mode == DUAL_MODE_JIT_SLEEP)
+    {
+        int32_t rem_ticks = (int32_t)(s_jit_wake_tick - now_tick);
+        if (rem_ticks > (int32_t)pdMS_TO_TICKS(3U))
+        {
+            uint32_t rem_ms = fira_ticks_to_ms((TickType_t)rem_ticks);
+            return (rem_ms < 4U) ? 4U : ((rem_ms > 1000U) ? 1000U : rem_ms);
+        }
+        s_slot_good_rounds = 0U;
+        s_dual_switch_req = false;
+        s_dual_mode = DUAL_MODE_SPARSE_ASSIST;
+        if (s_jit_target_slot == 2U && !s_session2_stopped)
+        {
+            if (fira_helper_start_session(&fira_ctx, s_session2_handle) == QERR_SUCCESS)
+            {
+                s_session2_active = true;
+                s_active_dual_slot = 2U;
+                s_fira_start_tick = xTaskGetTickCount();
+                return blk_ms + 190U;
+            }
+        }
+        if (!s_session1_stopped && fira_helper_start_session(&fira_ctx, session_handle) == QERR_SUCCESS)
+        {
+            s_session1_active = true;
+            s_active_dual_slot = 1U;
+            s_fira_start_tick = xTaskGetTickCount();
+        }
+        return blk_ms + 190U;
+    }
+
+    /* ------------------------------------------------------------------
+     * Mode 5: SPARSE_ASSIST — 9.0s stationary / 3.0s dynamic phase-locked
+     * bursts + JIT Deep-Sleep handoff (~1.0mA = ~10 days guaranteed!)
+     * ------------------------------------------------------------------ */
+    if (s_active_dual_slot == 1U && !s_session2_stopped)
+    {
+        TickType_t ref1 = (s_slot_good_rounds > 0U && s_s1_tick_valid) ? s_last_s1_ok_tick : s_fira_start_tick;
+        uint32_t since1_ms = fira_ticks_to_ms(now_tick - ref1);
+        uint32_t s1_timeout_ms = (s_slot_good_rounds == 0U) ? (blk_ms + 210U) : (blk_ms * 3U + 200U);
+        bool timed_out = (!s_dual_switch_req && since1_ms >= s1_timeout_ms);
+        if (s_dual_switch_req || timed_out)
+        {
+            if (timed_out && s_slot_good_rounds == 0U)
+            {
+                s_s1_tick_valid = false;
+                if (s_s1_fail_backoff < 4U) s_s1_fail_backoff++;
+            }
+            s_dual_switch_req = false;
+            s_slot_good_rounds = 0U;
+            if (s_session1_active)
+            {
+                (void)fira_helper_stop_session(&fira_ctx, session_handle);
+                s_session1_active = false;
+            }
+            now_tick = xTaskGetTickCount();
+            uint32_t jit_ms = fira_compute_jit_sleep_ms(s_s2_tick_valid, s_last_s2_ok_tick, now_tick, blk_ms);
+            if (jit_ms >= 14U)
+            {
+                s_dual_mode = DUAL_MODE_JIT_SLEEP;
+                s_jit_target_slot = 2U;
+                s_jit_wake_tick = now_tick + pdMS_TO_TICKS(jit_ms);
+                return (jit_ms > 1000U) ? 1000U : jit_ms;
+            }
+            if (fira_helper_start_session(&fira_ctx, s_session2_handle) == QERR_SUCCESS)
+            {
+                s_session2_active = true;
+                s_active_dual_slot = 2U;
+                s_fira_start_tick = xTaskGetTickCount();
+            }
+            else if (fira_helper_start_session(&fira_ctx, session_handle) == QERR_SUCCESS)
+            {
+                s_session1_active = true;
+                s_active_dual_slot = 1U;
+                s_fira_start_tick = xTaskGetTickCount();
+            }
+            return blk_ms + 190U;
+        }
+    }
+    else if (s_active_dual_slot == 2U && !s_session1_stopped)
+    {
+        TickType_t ref2 = (s_slot_good_rounds > 0U && s_s2_tick_valid) ? s_last_s2_ok_tick : s_fira_start_tick;
+        uint32_t since2_ms = fira_ticks_to_ms(now_tick - ref2);
+        uint32_t s2_timeout_ms = (s_slot_good_rounds == 0U) ? (blk_ms + 210U) : (blk_ms * 3U + 200U);
+        bool timed_out = (!s_dual_switch_req && since2_ms >= s2_timeout_ms);
+        if (s_dual_switch_req || timed_out)
+        {
+            if (timed_out && s_slot_good_rounds == 0U)
+            {
+                s_s2_tick_valid = false;
+                if (s_s2_fail_backoff < 4U) s_s2_fail_backoff++;
+            }
+            s_dual_switch_req = false;
+            s_slot_good_rounds = 0U;
+            if (s_session2_active)
+            {
+                (void)fira_helper_stop_session(&fira_ctx, s_session2_handle);
+                s_session2_active = false;
+            }
+            now_tick = xTaskGetTickCount();
+            uint32_t jit_ms = fira_compute_jit_sleep_ms(s_s1_tick_valid, s_last_s1_ok_tick, now_tick, blk_ms);
+            if (jit_ms >= 14U)
+            {
+                s_dual_mode = DUAL_MODE_JIT_SLEEP;
+                s_jit_target_slot = 1U;
+                s_jit_wake_tick = now_tick + pdMS_TO_TICKS(jit_ms);
+                return (jit_ms > 1000U) ? 1000U : jit_ms;
+            }
+            if (fira_helper_start_session(&fira_ctx, session_handle) == QERR_SUCCESS)
+            {
+                s_session1_active = true;
+                s_active_dual_slot = 1U;
+                s_fira_start_tick = xTaskGetTickCount();
+            }
+            return blk_ms + 190U;
+        }
+    }
+    return 1000U;
 }
 
 void fira_vota_stop(void)

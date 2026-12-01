@@ -72,13 +72,15 @@ void handle_FiraState(void);
 void fira_state_reset_retries(void);
 bool fira_is_ul_tx_due(void);
 
-#define VOTA_FIRA_BASE_SESSION_ID    42U
-#define VOTA_FIRA_MAX_SESSIONS_PROTO 8U
-#define VOTA_FIRA_MAX_SLOTS_PER_SESS 8U
-#define VOTA_FIRA_BLOCK_DURATION_MS  500U
+#define VOTA_FIRA_BASE_SESSION_ID      42U
+#define VOTA_FIRA_BASE2_SESSION_OFFSET 10U
+#define VOTA_FIRA_MAX_SESSIONS_PROTO   8U
+#define VOTA_FIRA_MAX_SLOTS_PER_SESS   8U
+#define VOTA_FIRA_BLOCK_DURATION_MS    500U
 
 void vota_fira_set_assigned_slot(uint32_t session_id, uint16_t short_addr);
 void vota_fira_set_assigned_slot_ex(uint32_t session_id, uint16_t short_addr, uint32_t block_duration_ms);
+void vota_fira_set_assigned_slot_dual(uint32_t session_id, uint16_t short_addr, uint32_t block_duration_ms, bool dual_base);
 uint32_t vota_fira_get_block_duration_ms(void);
 bool vota_fira_needs_reconfig(void);
 void vota_fira_restart_with_new_slot(void);

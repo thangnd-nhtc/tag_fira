@@ -326,8 +326,8 @@ void scan_ble_fira_init(void)
     static ble_gap_scan_params_t m_scan_param =
     {
         .active        = 0,
-        .interval      = MSEC_TO_UNITS(1000, UNIT_0_625_MS),
-        .window        = MSEC_TO_UNITS(25, UNIT_0_625_MS),
+        .interval      = MSEC_TO_UNITS(1250, UNIT_0_625_MS),
+        .window        = MSEC_TO_UNITS(15, UNIT_0_625_MS),
         .filter_policy = BLE_GAP_SCAN_FP_ACCEPT_ALL,
         .timeout       = 0,
     };

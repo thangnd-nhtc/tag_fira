@@ -1,0 +1,921 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mô phỏng Giao cắt Tia 3D AoA - 2 Base (Không cần TWR)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0b101b;
+      color: #e2e8f0;
+      min-height: 100vh;
+      padding: 16px;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 16px;
+      background: #131b2e;
+      border: 1px solid #23304d;
+      border-radius: 10px;
+      margin-bottom: 14px;
+    }
+    .header h1 {
+      font-size: 17px;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+    .header p {
+      font-size: 12.5px;
+      color: #94a3b8;
+      margin-top: 2px;
+    }
+    .presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    button {
+      background: #1e293b;
+      color: #e2e8f0;
+      border: 1px solid #334155;
+      border-radius: 7px;
+      padding: 7px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    button:hover { background: #29374f; border-color: #475569; }
+    button.active {
+      background: #0284c7;
+      border-color: #38bdf8;
+      color: #ffffff;
+    }
+    button.walk-active {
+      background: #059669;
+      border-color: #34d399;
+      color: #ffffff;
+    }
+    .grid-main {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr 330px;
+      gap: 14px;
+    }
+    @media (max-width: 1200px) {
+      .grid-main { grid-template-columns: 1fr 1fr; }
+      .panel-side { grid-column: span 2; }
+    }
+    @media (max-width: 780px) {
+      .grid-main { grid-template-columns: 1fr; }
+      .panel-side { grid-column: span 1; }
+    }
+    .card {
+      background: #131b2e;
+      border: 1px solid #23304d;
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card-title {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      font-weight: 600;
+      color: #cbd5e1;
+    }
+    .card-hint {
+      font-size: 11.5px;
+      color: #64748b;
+      font-weight: 400;
+    }
+    canvas {
+      width: 100%;
+      height: 410px;
+      background: #090e17;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      display: block;
+    }
+    #canvas2d { cursor: crosshair; }
+    #canvas3d { cursor: grab; }
+    #canvas3d:active { cursor: grabbing; }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 11.5px;
+      color: #94a3b8;
+    }
+    .dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+    .stat-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .stat-box {
+      background: #0d1424;
+      border: 1px solid #1e293b;
+      border-radius: 7px;
+      padding: 8px 10px;
+    }
+    .stat-label {
+      font-size: 11px;
+      color: #64748b;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    .stat-val {
+      font-family: "Consolas", "SFMono-Regular", monospace;
+      font-size: 13.5px;
+      font-weight: 700;
+      margin-top: 3px;
+      color: #f1f5f9;
+    }
+    .badge {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+    .badge-good { background: rgba(16, 185, 129, 0.18); color: #34d399; border: 1px solid rgba(52, 211, 153, 0.4); }
+    .badge-warn { background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.4); }
+    .badge-bad  { background: rgba(239, 68, 68, 0.18); color: #f87171; border: 1px solid rgba(248, 113, 113, 0.4); }
+    .control-group {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .control-header {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #cbd5e1;
+    }
+    .control-header span:last-child {
+      font-family: "Consolas", monospace;
+      color: #38bdf8;
+    }
+    input[type="range"] {
+      width: 100%;
+      accent-color: #38bdf8;
+      cursor: pointer;
+    }
+    .note-box {
+      background: rgba(2, 132, 199, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      border-radius: 7px;
+      padding: 9px 10px;
+      font-size: 12px;
+      line-height: 1.45;
+      color: #cbd5e1;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1>Mô phỏng Định vị (X, Y, Z) bằng Giao cắt Tia 3D AoA — 2 Base (Không cần TWR)</h1>
+      <p>Tag chỉ phát 1 gói Blink UWB (~0.3 ms) • Không đo khoảng cách dist • Không cần đồng bộ clock giữa 2 Base</p>
+    </div>
+    <div class="presets">
+      <button id="btnPreset180">1. Đối diện thẳng 180° (Dễ suy biến ở tâm)</button>
+      <button id="btnPresetOffset" class="active">2. Hành lang lệch tâm (Chéo góc ~80°)</button>
+      <button id="btnPreset90">3. Vuông góc 90° (Tối ưu nhất)</button>
+      <button id="btnWalk">▶ Tự động di chuyển Tag</button>
+    </div>
+  </div>
+
+  <div class="grid-main">
+    <!-- 3D Perspective View -->
+    <div class="card">
+      <div class="card-title">
+        <span>Không gian 3D (Tia AoA & Đám mây 60 lần phát Blink)</span>
+        <span class="card-hint">Kéo chuột để xoay góc nhìn 3D</span>
+      </div>
+      <canvas id="canvas3d"></canvas>
+      <div class="legend">
+        <span><i class="dot" style="background:#38bdf8"></i>Base 1 (Tia 1)</span>
+        <span><i class="dot" style="background:#a855f7"></i>Base 2 (Tia 2)</span>
+        <span><i class="dot" style="background:#22c55e"></i>Tag thật (X,Y,Z)</span>
+        <span><i class="dot" style="background:#f97316"></i>Điểm cắt ước lượng</span>
+      </div>
+    </div>
+
+    <!-- 2D Top-Down Interactive Map + GDOP Heatmap -->
+    <div class="card">
+      <div class="card-title">
+        <span>Mặt bằng 2D (XY) & Bản đồ nhiệt sai số hình học</span>
+        <span class="card-hint">Click / kéo chuột để đặt vị trí Tag</span>
+      </div>
+      <canvas id="canvas2d"></canvas>
+      <div class="legend">
+        <span><i class="dot" style="background:#064e3b;border:1px solid #10b981"></i>Vùng cắt tốt (sai số nhỏ)</span>
+        <span><i class="dot" style="background:#7f1d1d;border:1px solid #ef4444"></i>Vùng suy biến 180° / ngoài FoV</span>
+      </div>
+    </div>
+
+    <!-- Controls & Live Readout -->
+    <div class="card panel-side">
+      <div class="card-title">
+        <span>Thông số đo & Điều khiển</span>
+        <span id="statusBadge" class="badge badge-good">GÓC CẮT TỐT</span>
+      </div>
+
+      <div class="stat-grid">
+        <div class="stat-box">
+          <div class="stat-label">Base 1 nhận (chỉ góc)</div>
+          <div class="stat-val" id="valB1">az: --° | el: --°</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Base 2 nhận (chỉ góc)</div>
+          <div class="stat-val" id="valB2">az: --° | el: --°</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Tọa độ thật (m)</div>
+          <div class="stat-val" id="valTrue" style="color:#4ade80">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Ước lượng trung bình</div>
+          <div class="stat-val" id="valEst" style="color:#fb923c">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Góc cắt 2 tia (α)</div>
+          <div class="stat-val" id="valAngle">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Sai số RMS 3D (60 gói)</div>
+          <div class="stat-val" id="valRms">--</div>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <div class="control-header">
+          <span>Độ cao Tag Z (m)</span>
+          <span id="lblTagZ">1.10 m</span>
+        </div>
+        <input type="range" id="rngTagZ" min="0.1" max="2.6" step="0.05" value="1.10" />
+      </div>
+
+      <div class="control-group">
+        <div class="control-header">
+          <span>Nhiễu góc đo AoA σ (độ)</span>
+          <span id="lblNoise">1.5°</span>
+        </div>
+        <input type="range" id="rngNoise" min="0.1" max="4.5" step="0.1" value="1.5" />
+      </div>
+
+      <div class="control-group">
+        <div class="control-header">
+          <span>Độ lệch ngang 2 Base (Offset Y)</span>
+          <span id="lblOffset">1.80 m</span>
+        </div>
+        <input type="range" id="rngOffset" min="0.0" max="3.0" step="0.1" value="1.8" />
+      </div>
+
+      <div class="control-group">
+        <div class="control-header">
+          <span>Khoảng cách 2 Base (Trục X)</span>
+          <span id="lblSpan">5.60 m</span>
+        </div>
+        <input type="range" id="rngSpan" min="3.0" max="7.6" step="0.2" value="5.6" />
+      </div>
+
+      <div class="control-group">
+        <div class="control-header">
+          <span>Góc mở FoV mỗi Base (±Az)</span>
+          <span id="lblFov">±65°</span>
+        </div>
+        <input type="range" id="rngFov" min="45" max="80" step="1" value="65" />
+      </div>
+
+      <div class="note-box" id="explainBox">
+        <b>Gợi ý thử nhanh:</b> Bấm <b>"1. Đối diện thẳng 180°"</b> rồi kéo Tag vào đúng vạch đỏ nối giữa 2 Base — bạn sẽ thấy đám mây cam bị kéo dài dọc trục vì 2 tia trùng nhau (α ≈ 0°). Sau đó kéo thanh <b>Độ lệch ngang (Offset Y)</b> lên ~1.8 m, đám mây gom gọn lại ngay lập tức!
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const DEG = Math.PI / 180;
+    const RAD = 180 / Math.PI;
+
+    const state = {
+      preset: 'offset', // '180', 'offset', '90'
+      tag: { x: 0.25, y: 0.15, z: 1.10 },
+      sigmaDeg: 1.5,
+      fovAzDeg: 65,
+      fovElDeg: 55,
+      spanX: 5.6,
+      offsetY: 1.8,
+      baseZ: 2.1,
+      bases: [],
+      camYaw: -0.68,
+      camPitch: 0.48,
+      walking: false,
+      walkT: 0,
+      heatmapDirty: true,
+      heatmapCanvas: document.createElement('canvas')
+    };
+
+    const c3d = document.getElementById('canvas3d');
+    const ctx3d = c3d.getContext('2d');
+    const c2d = document.getElementById('canvas2d');
+    const ctx2d = c2d.getContext('2d');
+
+    function dot(a, b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+    function sub(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+    function add(a, b) { return [a[0]+b[0], a[1]+b[1], a[2]+b[2]]; }
+    function scale(a, s) { return [a[0]*s, a[1]*s, a[2]*s]; }
+    function norm(a) { return Math.hypot(a[0], a[1], a[2]); }
+    function normalize(a) {
+      const n = norm(a) || 1;
+      return [a[0]/n, a[1]/n, a[2]/n];
+    }
+
+    function makeBase(name, color, pos, target) {
+      const dir = normalize(sub(target, pos));
+      const yaw = Math.atan2(dir[1], dir[0]);
+      const pitch = Math.asin(Math.max(-0.99, Math.min(0.99, dir[2])));
+      const cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
+      const f = [cp * cy, cp * sy, sp];
+      const r = [sy, -cy, 0];
+      const u = [-sp * cy, -sp * sy, cp];
+      return { name, color, pos, yaw, pitch, f, r, u };
+    }
+
+    function rebuildBases() {
+      const halfX = state.spanX / 2;
+      if (state.preset === '90') {
+        state.bases = [
+          makeBase('Base 1', '#38bdf8', [-halfX, 0, state.baseZ], [0.4, 0.2, 1.0]),
+          makeBase('Base 2', '#a855f7', [0.2, -halfX, state.baseZ], [0.2, 0.4, 1.0])
+        ];
+      } else {
+        const off = (state.preset === '180') ? 0.0 : state.offsetY;
+        state.bases = [
+          makeBase('Base 1', '#38bdf8', [-halfX, -off, state.baseZ], [0, 0, 1.05]),
+          makeBase('Base 2', '#a855f7', [ halfX,  off, state.baseZ], [0, 0, 1.05])
+        ];
+      }
+      state.heatmapDirty = true;
+    }
+
+    function measureAoA(base, pt) {
+      const v = sub(pt, base.pos);
+      const vf = dot(v, base.f);
+      const vr = dot(v, base.r);
+      const vu = dot(v, base.u);
+      const az = Math.atan2(vr, vf);
+      const el = Math.atan2(vu, Math.hypot(vf, vr));
+      const inFov = (vf > 0.12) &&
+                    (Math.abs(az * RAD) <= state.fovAzDeg) &&
+                    (Math.abs(el * RAD) <= state.fovElDeg);
+      return { az, el, inFov, distTrue: norm(v) };
+    }
+
+    function rayFromAngles(base, az, el) {
+      const ce = Math.cos(el), se = Math.sin(el);
+      const ca = Math.cos(az), sa = Math.sin(az);
+      return normalize([
+        ce * ca * base.f[0] + ce * sa * base.r[0] + se * base.u[0],
+        ce * ca * base.f[1] + ce * sa * base.r[1] + se * base.u[1],
+        ce * ca * base.f[2] + ce * sa * base.r[2] + se * base.u[2]
+      ]);
+    }
+
+    function intersectRays(p1, d1, p2, d2) {
+      const w0 = sub(p1, p2);
+      const b = Math.max(-1, Math.min(1, dot(d1, d2)));
+      const d = dot(d1, w0);
+      const e = dot(d2, w0);
+      const denom = 1 - b * b;
+      const crossAngleDeg = Math.asin(Math.sqrt(Math.max(0, denom))) * RAD;
+
+      if (denom < 1e-5) {
+        return { valid: false, crossAngleDeg, reason: 'parallel' };
+      }
+      const t1 = (b * e - d) / denom;
+      const t2 = (e - b * d) / denom;
+      if (t1 <= 0.08 || t2 <= 0.08 || t1 > 25 || t2 > 25) {
+        return { valid: false, crossAngleDeg, t1, t2, reason: 'diverged' };
+      }
+      const c1 = add(p1, scale(d1, t1));
+      const c2 = add(p2, scale(d2, t2));
+      const mid = scale(add(c1, c2), 0.5);
+      const skewGap = norm(sub(c1, c2));
+      return { valid: true, mid, c1, c2, t1, t2, skewGap, crossAngleDeg };
+    }
+
+    function seededGauss(seed) {
+      const u1 = Math.max(1e-6, Math.abs((Math.sin(seed * 12.9898 + 78.233) * 43758.5453) % 1));
+      const u2 = Math.abs((Math.sin(seed * 93.9898 + 19.123) * 24634.6345) % 1);
+      return Math.sqrt(-2.0 * Math.log(Math.max(1e-6, u1))) * Math.cos(2 * Math.PI * u2);
+    }
+
+    function simulateTag(pt) {
+      const b1 = state.bases[0], b2 = state.bases[1];
+      const m1 = measureAoA(b1, pt);
+      const m2 = measureAoA(b2, pt);
+      const bothInFov = m1.inFov && m2.inFov;
+
+      const d1True = rayFromAngles(b1, m1.az, m1.el);
+      const d2True = rayFromAngles(b2, m2.az, m2.el);
+      const ideal = intersectRays(b1.pos, d1True, b2.pos, d2True);
+
+      const samples = [];
+      let sumErrSq = 0;
+      let mean = [0, 0, 0];
+      let sampleRay = null;
+      const N = 60;
+
+      if (bothInFov) {
+        const edge1 = 1 + 0.65 * Math.max(0, (Math.abs(m1.az * RAD) - 45) / 20);
+        const edge2 = 1 + 0.65 * Math.max(0, (Math.abs(m2.az * RAD) - 45) / 20);
+        const sig1 = state.sigmaDeg * DEG * edge1;
+        const sig2 = state.sigmaDeg * DEG * edge2;
+
+        for (let i = 0; i < N; i++) {
+          const seedBase = i * 7.13 + pt[0] * 3.1 + pt[1] * 5.7 + pt[2] * 2.3;
+          const az1 = m1.az + seededGauss(seedBase + 1) * sig1;
+          const el1 = m1.el + seededGauss(seedBase + 2) * sig1;
+          const az2 = m2.az + seededGauss(seedBase + 3) * sig2;
+          const el2 = m2.el + seededGauss(seedBase + 4) * sig2;
+          const r1 = rayFromAngles(b1, az1, el1);
+          const r2 = rayFromAngles(b2, az2, el2);
+          const res = intersectRays(b1.pos, r1, b2.pos, r2);
+          if (i === 0) sampleRay = { r1, r2, res, az1, el1, az2, el2 };
+          if (res.valid && res.skewGap < 1.5) {
+            samples.push(res.mid);
+            const err = norm(sub(res.mid, pt));
+            sumErrSq += err * err;
+            mean = add(mean, res.mid);
+          }
+        }
+        if (samples.length > 0) {
+          mean = scale(mean, 1 / samples.length);
+        }
+      }
+
+      const rmsM = samples.length > 0 ? Math.sqrt(sumErrSq / samples.length) : Infinity;
+      return { m1, m2, bothInFov, crossAngleDeg: ideal.crossAngleDeg, samples, mean, rmsM, sampleRay };
+    }
+
+    function updateHeatmap() {
+      const W = 88, H = 88;
+      state.heatmapCanvas.width = W;
+      state.heatmapCanvas.height = H;
+      const hctx = state.heatmapCanvas.getContext('2d');
+      const img = hctx.createImageData(W, H);
+      const b1 = state.bases[0], b2 = state.bases[1];
+      const sig = Math.max(0.5, state.sigmaDeg) * DEG;
+
+      for (let py = 0; py < H; py++) {
+        const wy = 4.2 - (py / (H - 1)) * 8.4;
+        for (let px = 0; px < W; px++) {
+          const wx = -4.2 + (px / (W - 1)) * 8.4;
+          const pt = [wx, wy, state.tag.z];
+          const m1 = measureAoA(b1, pt);
+          const m2 = measureAoA(b2, pt);
+          const idx = (py * W + px) * 4;
+
+          if (!m1.inFov || !m2.inFov) {
+            img.data[idx] = 20; img.data[idx+1] = 24; img.data[idx+2] = 38; img.data[idx+3] = 220;
+            continue;
+          }
+          const d1 = rayFromAngles(b1, m1.az, m1.el);
+          const d2 = rayFromAngles(b2, m2.az, m2.el);
+          const sinA = Math.sqrt(Math.max(1e-5, 1 - Math.pow(dot(d1, d2), 2)));
+          const estErrM = sig * Math.hypot(m1.distTrue, m2.distTrue) / sinA;
+
+          let r, g, b;
+          if (estErrM < 0.15) {
+            r = 12; g = 115; b = 80;
+          } else if (estErrM < 0.35) {
+            const t = (estErrM - 0.15) / 0.20;
+            r = Math.round(12 + t * 170); g = Math.round(115 + t * 25); b = Math.round(80 - t * 60);
+          } else {
+            const t = Math.min(1, (estErrM - 0.35) / 0.65);
+            r = Math.round(182 + t * 55); g = Math.round(140 - t * 115); b = 25;
+          }
+          img.data[idx] = r; img.data[idx+1] = g; img.data[idx+2] = b; img.data[idx+3] = 115;
+        }
+      }
+      hctx.putImageData(img, 0, 0);
+      state.heatmapDirty = false;
+    }
+
+    function resizeCanvas(canvas) {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.round(rect.width * dpr);
+      const h = Math.round(rect.height * dpr);
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      return { w: rect.width, h: rect.height, dpr };
+    }
+
+    function project3D(pt, w, h) {
+      const cy = Math.cos(state.camYaw), sy = Math.sin(state.camYaw);
+      const cp = Math.cos(state.camPitch), sp = Math.sin(state.camPitch);
+      const x = pt[0], y = pt[1], z = pt[2] - 1.0;
+      const rx = x * cy - y * sy;
+      const ry = x * sy + y * cy;
+      const vy = ry * sp + z * cp;
+      const vz = ry * cp - z * sp;
+      const dist = 11.5 + vz;
+      const scaleF = Math.min(w, h) * 1.18 / Math.max(2.0, dist);
+      return { sx: w * 0.5 + rx * scaleF, sy: h * 0.54 - vy * scaleF, depth: dist };
+    }
+
+    function drawLine3D(ctx, a, b, w, h, stroke, lineWidth = 1, dash = []) {
+      const pa = project3D(a, w, h);
+      const pb = project3D(b, w, h);
+      ctx.save();
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = lineWidth;
+      if (dash.length) ctx.setLineDash(dash);
+      ctx.beginPath();
+      ctx.moveTo(pa.sx, pa.sy);
+      ctx.lineTo(pb.sx, pb.sy);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function draw3D(sim) {
+      const { w, h, dpr } = resizeCanvas(c3d);
+      ctx3d.save();
+      ctx3d.scale(dpr, dpr);
+      ctx3d.clearRect(0, 0, w, h);
+
+      for (let g = -4; g <= 4; g += 1) {
+        const major = (g === 0);
+        drawLine3D(ctx3d, [g, -4, 0], [g, 4, 0], w, h, major ? '#263554' : '#152036', major ? 1.4 : 1);
+        drawLine3D(ctx3d, [-4, g, 0], [4, g, 0], w, h, major ? '#263554' : '#152036', major ? 1.4 : 1);
+      }
+
+      const b1 = state.bases[0], b2 = state.bases[1];
+      drawLine3D(ctx3d, [b1.pos[0], b1.pos[1], 0], [b2.pos[0], b2.pos[1], 0], w, h, 'rgba(148,163,184,0.22)', 1, [4, 4]);
+
+      for (const b of state.bases) {
+        drawLine3D(ctx3d, [b.pos[0], b.pos[1], 0], b.pos, w, h, 'rgba(148,163,184,0.4)', 1.5, [3, 3]);
+        const coneLen = 2.6;
+        const azLim = state.fovAzDeg * DEG;
+        const elLim = 28 * DEG;
+        const corners = [
+          rayFromAngles(b, -azLim, -elLim),
+          rayFromAngles(b,  azLim, -elLim),
+          rayFromAngles(b,  azLim,  elLim),
+          rayFromAngles(b, -azLim,  elLim)
+        ].map(d => add(b.pos, scale(d, coneLen)));
+
+        for (let i = 0; i < 4; i++) {
+          drawLine3D(ctx3d, b.pos, corners[i], w, h, b.color + '44', 1);
+          drawLine3D(ctx3d, corners[i], corners[(i + 1) % 4], w, h, b.color + '33', 1);
+        }
+
+        const pb = project3D(b.pos, w, h);
+        ctx3d.fillStyle = b.color;
+        ctx3d.beginPath();
+        ctx3d.arc(pb.sx, pb.sy, 6.5, 0, Math.PI * 2);
+        ctx3d.fill();
+        ctx3d.fillStyle = '#f8fafc';
+        ctx3d.font = 'bold 12px sans-serif';
+        ctx3d.fillText(`${b.name} (${b.pos[2].toFixed(1)}m)`, pb.sx + 9, pb.sy - 6);
+      }
+
+      const tagPt = [state.tag.x, state.tag.y, state.tag.z];
+      drawLine3D(ctx3d, [tagPt[0], tagPt[1], 0], tagPt, w, h, 'rgba(34,197,94,0.45)', 1.2, [3, 3]);
+
+      for (const s of sim.samples) {
+        const ps = project3D(s, w, h);
+        ctx3d.fillStyle = 'rgba(251, 146, 60, 0.55)';
+        ctx3d.beginPath();
+        ctx3d.arc(ps.sx, ps.sy, 2.7, 0, Math.PI * 2);
+        ctx3d.fill();
+      }
+
+      if (sim.bothInFov && sim.sampleRay) {
+        const { r1, r2, res } = sim.sampleRay;
+        const len1 = res.valid ? res.t1 * 1.18 : 7.0;
+        const len2 = res.valid ? res.t2 * 1.18 : 7.0;
+        drawLine3D(ctx3d, b1.pos, add(b1.pos, scale(r1, len1)), w, h, '#38bdf8', 2.0);
+        drawLine3D(ctx3d, b2.pos, add(b2.pos, scale(r2, len2)), w, h, '#a855f7', 2.0);
+
+        if (res.valid) {
+          drawLine3D(ctx3d, res.c1, res.c2, w, h, '#facc15', 2.2);
+          const pm = project3D(res.mid, w, h);
+          ctx3d.fillStyle = '#f97316';
+          ctx3d.strokeStyle = '#fff7ed';
+          ctx3d.lineWidth = 1.5;
+          ctx3d.beginPath();
+          ctx3d.arc(pm.sx, pm.sy, 5.5, 0, Math.PI * 2);
+          ctx3d.fill();
+          ctx3d.stroke();
+        }
+      }
+
+      const ptProj = project3D(tagPt, w, h);
+      ctx3d.fillStyle = '#22c55e';
+      ctx3d.strokeStyle = '#ecfdf5';
+      ctx3d.lineWidth = 1.8;
+      ctx3d.beginPath();
+      ctx3d.arc(ptProj.sx, ptProj.sy, 6.5, 0, Math.PI * 2);
+      ctx3d.fill();
+      ctx3d.stroke();
+
+      ctx3d.restore();
+    }
+
+    function worldTo2D(wx, wy, w, h) {
+      const pad = 28;
+      const size = Math.min(w, h) - pad * 2;
+      const ox = (w - size) / 2;
+      const oy = (h - size) / 2;
+      return {
+        x: ox + ((wx + 4.2) / 8.4) * size,
+        y: oy + ((4.2 - wy) / 8.4) * size,
+        ox, oy, size
+      };
+    }
+
+    function screenToWorld2D(sx, sy, w, h) {
+      const pad = 28;
+      const size = Math.min(w, h) - pad * 2;
+      const ox = (w - size) / 2;
+      const oy = (h - size) / 2;
+      const wx = ((sx - ox) / size) * 8.4 - 4.2;
+      const wy = 4.2 - ((sy - oy) / size) * 8.4;
+      return {
+        x: Math.max(-3.9, Math.min(3.9, wx)),
+        y: Math.max(-3.9, Math.min(3.9, wy))
+      };
+    }
+
+    function draw2D(sim) {
+      if (state.heatmapDirty) updateHeatmap();
+      const { w, h, dpr } = resizeCanvas(c2d);
+      ctx2d.save();
+      ctx2d.scale(dpr, dpr);
+      ctx2d.clearRect(0, 0, w, h);
+
+      const box = worldTo2D(-4.2, 4.2, w, h);
+      ctx2d.drawImage(state.heatmapCanvas, box.ox, box.oy, box.size, box.size);
+
+      ctx2d.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+      ctx2d.lineWidth = 1;
+      for (let g = -4; g <= 4; g++) {
+        const pA = worldTo2D(g, -4.2, w, h);
+        const pB = worldTo2D(g,  4.2, w, h);
+        ctx2d.beginPath(); ctx2d.moveTo(pA.x, pA.y); ctx2d.lineTo(pB.x, pB.y); ctx2d.stroke();
+        const pC = worldTo2D(-4.2, g, w, h);
+        const pD = worldTo2D( 4.2, g, w, h);
+        ctx2d.beginPath(); ctx2d.moveTo(pC.x, pC.y); ctx2d.lineTo(pD.x, pD.y); ctx2d.stroke();
+      }
+
+      for (const b of state.bases) {
+        const pb = worldTo2D(b.pos[0], b.pos[1], w, h);
+        const yaw2d = Math.atan2(b.f[1], b.f[0]);
+        const halfFov = state.fovAzDeg * DEG;
+        const rPx = (7.2 / 8.4) * box.size;
+        ctx2d.save();
+        ctx2d.strokeStyle = b.color + '88';
+        ctx2d.setLineDash([5, 4]);
+        ctx2d.beginPath();
+        ctx2d.moveTo(pb.x, pb.y);
+        ctx2d.lineTo(pb.x + Math.cos(-yaw2d - halfFov) * rPx, pb.y + Math.sin(-yaw2d - halfFov) * rPx);
+        ctx2d.moveTo(pb.x, pb.y);
+        ctx2d.lineTo(pb.x + Math.cos(-yaw2d + halfFov) * rPx, pb.y + Math.sin(-yaw2d + halfFov) * rPx);
+        ctx2d.stroke();
+        ctx2d.restore();
+      }
+
+      for (const s of sim.samples) {
+        const ps = worldTo2D(s[0], s[1], w, h);
+        ctx2d.fillStyle = 'rgba(251, 146, 60, 0.7)';
+        ctx2d.beginPath();
+        ctx2d.arc(ps.x, ps.y, 2.5, 0, Math.PI * 2);
+        ctx2d.fill();
+      }
+
+      if (sim.bothInFov && sim.sampleRay) {
+        const b1 = state.bases[0], b2 = state.bases[1];
+        const { r1, r2, res } = sim.sampleRay;
+        const e1 = add(b1.pos, scale(r1, res.valid ? res.t1 * 1.15 : 7));
+        const e2 = add(b2.pos, scale(r2, res.valid ? res.t2 * 1.15 : 7));
+        const p1 = worldTo2D(b1.pos[0], b1.pos[1], w, h);
+        const pe1 = worldTo2D(e1[0], e1[1], w, h);
+        const p2 = worldTo2D(b2.pos[0], b2.pos[1], w, h);
+        const pe2 = worldTo2D(e2[0], e2[1], w, h);
+
+        ctx2d.strokeStyle = '#38bdf8'; ctx2d.lineWidth = 2;
+        ctx2d.beginPath(); ctx2d.moveTo(p1.x, p1.y); ctx2d.lineTo(pe1.x, pe1.y); ctx2d.stroke();
+        ctx2d.strokeStyle = '#a855f7'; ctx2d.lineWidth = 2;
+        ctx2d.beginPath(); ctx2d.moveTo(p2.x, p2.y); ctx2d.lineTo(pe2.x, pe2.y); ctx2d.stroke();
+      }
+
+      for (const b of state.bases) {
+        const pb = worldTo2D(b.pos[0], b.pos[1], w, h);
+        ctx2d.fillStyle = b.color;
+        ctx2d.strokeStyle = '#0f172a';
+        ctx2d.lineWidth = 2;
+        ctx2d.beginPath();
+        ctx2d.arc(pb.x, pb.y, 7, 0, Math.PI * 2);
+        ctx2d.fill();
+        ctx2d.stroke();
+        ctx2d.fillStyle = '#f8fafc';
+        ctx2d.font = 'bold 11.5px sans-serif';
+        ctx2d.fillText(b.name, pb.x + 9, pb.y + 4);
+      }
+
+      const pt = worldTo2D(state.tag.x, state.tag.y, w, h);
+      ctx2d.fillStyle = '#22c55e';
+      ctx2d.strokeStyle = '#ffffff';
+      ctx2d.lineWidth = 2;
+      ctx2d.beginPath();
+      ctx2d.arc(pt.x, pt.y, 6.5, 0, Math.PI * 2);
+      ctx2d.fill();
+      ctx2d.stroke();
+
+      ctx2d.restore();
+    }
+
+    function updateUI(sim) {
+      document.getElementById('valB1').textContent = sim.m1.inFov
+        ? `az:${(sim.m1.az*RAD).toFixed(1)}° el:${(sim.m1.el*RAD).toFixed(1)}°`
+        : 'Ngoài vùng FoV!';
+      document.getElementById('valB2').textContent = sim.m2.inFov
+        ? `az:${(sim.m2.az*RAD).toFixed(1)}° el:${(sim.m2.el*RAD).toFixed(1)}°`
+        : 'Ngoài vùng FoV!';
+
+      document.getElementById('valTrue').textContent =
+        `(${state.tag.x.toFixed(2)}, ${state.tag.y.toFixed(2)}, ${state.tag.z.toFixed(2)})`;
+
+      const badge = document.getElementById('statusBadge');
+      if (!sim.bothInFov) {
+        document.getElementById('valEst').textContent = 'Không đủ 2 tia';
+        document.getElementById('valAngle').textContent = '--';
+        document.getElementById('valRms').textContent = '--';
+        badge.className = 'badge badge-bad';
+        badge.textContent = 'NGOÀI VÙNG PHỦ 2 BASE';
+        return;
+      }
+
+      document.getElementById('valAngle').textContent = `${sim.crossAngleDeg.toFixed(1)}°`;
+      if (sim.samples.length > 0) {
+        document.getElementById('valEst').textContent =
+          `(${sim.mean[0].toFixed(2)}, ${sim.mean[1].toFixed(2)}, ${sim.mean[2].toFixed(2)})`;
+        document.getElementById('valRms').textContent = `${(sim.rmsM * 100).toFixed(1)} cm`;
+      } else {
+        document.getElementById('valEst').textContent = 'Tia phân kỳ!';
+        document.getElementById('valRms').textContent = '> 200 cm';
+      }
+
+      if (sim.crossAngleDeg >= 35 && sim.rmsM < 0.25) {
+        badge.className = 'badge badge-good';
+        badge.textContent = `TỐT (α = ${sim.crossAngleDeg.toFixed(0)}°)`;
+      } else if (sim.crossAngleDeg >= 15) {
+        badge.className = 'badge badge-warn';
+        badge.textContent = `LỆCH DỌC TRỤC (α = ${sim.crossAngleDeg.toFixed(0)}°)`;
+      } else {
+        badge.className = 'badge badge-bad';
+        badge.textContent = `SUY BIẾN 180° (α = ${sim.crossAngleDeg.toFixed(1)}°)`;
+      }
+    }
+
+    function render() {
+      const sim = simulateTag([state.tag.x, state.tag.y, state.tag.z]);
+      draw3D(sim);
+      draw2D(sim);
+      updateUI(sim);
+    }
+
+    function setPreset(p) {
+      state.preset = p;
+      document.getElementById('btnPreset180').classList.toggle('active', p === '180');
+      document.getElementById('btnPresetOffset').classList.toggle('active', p === 'offset');
+      document.getElementById('btnPreset90').classList.toggle('active', p === '90');
+      if (p === '180') {
+        state.tag.x = 0.0; state.tag.y = 0.0;
+      } else if (p === 'offset') {
+        if (state.offsetY < 0.5) {
+          state.offsetY = 1.8;
+          document.getElementById('rngOffset').value = '1.8';
+          document.getElementById('lblOffset').textContent = '1.80 m';
+        }
+        state.tag.x = 0.0; state.tag.y = 0.0;
+      } else if (p === '90') {
+        state.tag.x = 0.15; state.tag.y = 0.15;
+      }
+      rebuildBases();
+      render();
+    }
+
+    document.getElementById('btnPreset180').onclick = () => setPreset('180');
+    document.getElementById('btnPresetOffset').onclick = () => setPreset('offset');
+    document.getElementById('btnPreset90').onclick = () => setPreset('90');
+
+    document.getElementById('btnWalk').onclick = (e) => {
+      state.walking = !state.walking;
+      e.target.classList.toggle('walk-active', state.walking);
+      e.target.textContent = state.walking ? '⏸ Dừng di chuyển' : '▶ Tự động di chuyển Tag';
+    };
+
+    document.getElementById('rngTagZ').oninput = (e) => {
+      state.tag.z = parseFloat(e.target.value);
+      document.getElementById('lblTagZ').textContent = state.tag.z.toFixed(2) + ' m';
+      state.heatmapDirty = true;
+      render();
+    };
+    document.getElementById('rngNoise').oninput = (e) => {
+      state.sigmaDeg = parseFloat(e.target.value);
+      document.getElementById('lblNoise').textContent = state.sigmaDeg.toFixed(1) + '°';
+      state.heatmapDirty = true;
+      render();
+    };
+    document.getElementById('rngOffset').oninput = (e) => {
+      state.offsetY = parseFloat(e.target.value);
+      document.getElementById('lblOffset').textContent = state.offsetY.toFixed(2) + ' m';
+      if (state.preset === '180' && state.offsetY > 0) {
+        state.preset = 'offset';
+        document.getElementById('btnPreset180').classList.remove('active');
+        document.getElementById('btnPresetOffset').classList.add('active');
+      }
+      rebuildBases();
+      render();
+    };
+    document.getElementById('rngSpan').oninput = (e) => {
+      state.spanX = parseFloat(e.target.value);
+      document.getElementById('lblSpan').textContent = state.spanX.toFixed(2) + ' m';
+      rebuildBases();
+      render();
+    };
+    document.getElementById('rngFov').oninput = (e) => {
+      state.fovAzDeg = parseFloat(e.target.value);
+      document.getElementById('lblFov').textContent = '±' + state.fovAzDeg + '°';
+      state.heatmapDirty = true;
+      render();
+    };
+
+    let drag2D = false;
+    function handle2DPointer(e) {
+      const rect = c2d.getBoundingClientRect();
+      const wPos = screenToWorld2D(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+      state.tag.x = wPos.x;
+      state.tag.y = wPos.y;
+      render();
+    }
+    c2d.addEventListener('pointerdown', (e) => { drag2D = true; c2d.setPointerCapture(e.pointerId); handle2DPointer(e); });
+    c2d.addEventListener('pointermove', (e) => { if (drag2D) handle2DPointer(e); });
+    c2d.addEventListener('pointerup', () => { drag2D = false; });
+
+    let drag3D = false, lastX = 0, lastY = 0;
+    c3d.addEventListener('pointerdown', (e) => {
+      drag3D = true; lastX = e.clientX; lastY = e.clientY;
+      c3d.setPointerCapture(e.pointerId);
+    });
+    c3d.addEventListener('pointermove', (e) => {
+      if (!drag3D) return;
+      state.camYaw += (e.clientX - lastX) * 0.008;
+      state.camPitch = Math.max(0.12, Math.min(1.38, state.camPitch + (e.clientY - lastY) * 0.008));
+      lastX = e.clientX; lastY = e.clientY;
+      render();
+    });
+    c3d.addEventListener('pointerup', () => { drag3D = false; });
+
+    window.addEventListener('resize', render);
+
+    function loop() {
+      if (state.walking) {
+        state.walkT += 0.02;
+        state.tag.x = Math.cos(state.walkT) * 1.45;
+        state.tag.y = Math.sin(state.walkT * 1.7) * 1.15;
+        render();
+      }
+      requestAnimationFrame(loop);
+    }
+
+    rebuildBases();
+    render();
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>

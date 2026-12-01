@@ -15,6 +15,7 @@
 #include "state_machine.h"
 
 extern bool fira_vota_start_ex(uint32_t session_id, uint16_t short_addr, uint32_t block_duration_ms, bool one_to_many);
+extern bool fira_vota_start_dual(uint32_t session1_id, uint32_t session2_id, uint16_t short_addr, uint32_t block_duration_ms, bool one_to_many);
 extern void fira_vota_stop(void);
 extern void uwb_config_init(void);
 extern void uwb_config_init_no_sleep(void);
@@ -26,10 +27,20 @@ static bool s_fira_twr_active = false;
 static volatile uint32_t s_fira_req_session_id   = VOTA_FIRA_BASE_SESSION_ID;
 static volatile uint16_t s_fira_req_short_addr   = 0x0001U;
 static volatile uint32_t s_fira_req_block_ms     = VOTA_FIRA_BLOCK_DURATION_MS;
+static volatile bool     s_fira_req_dual_base    = false;
 static uint32_t          s_fira_cur_session_id   = 0U;
 static uint16_t          s_fira_cur_short_addr   = 0U;
 static uint32_t          s_fira_cur_block_ms     = 0U;
+static bool              s_fira_cur_dual_base    = false;
 static volatile bool     s_fira_reconfig_pending = false;
+static volatile uint32_t s_last_good_round_tick  = 0U;
+static volatile bool     s_last_good_round_valid = false;
+
+void vota_fira_mark_good_round(uint32_t tick_now)
+{
+    s_last_good_round_tick  = tick_now;
+    s_last_good_round_valid = true;
+}
 
 const struct dwt_probe_s dw3000_probe_interf = {0};
 
@@ -170,7 +181,7 @@ void vota_uwb_raw_init(void)
     }
 }
 
-void vota_fira_set_assigned_slot_ex(uint32_t session_id, uint16_t short_addr, uint32_t block_duration_ms)
+void vota_fira_set_assigned_slot_dual(uint32_t session_id, uint16_t short_addr, uint32_t block_duration_ms, bool dual_base)
 {
     if (short_addr == 0x0000U || short_addr == 0xFFFFU)
     {
@@ -184,19 +195,26 @@ void vota_fira_set_assigned_slot_ex(uint32_t session_id, uint16_t short_addr, ui
     s_fira_req_session_id = session_id;
     s_fira_req_short_addr = short_addr;
     s_fira_req_block_ms   = block_duration_ms;
+    s_fira_req_dual_base  = dual_base;
 
     if (s_fira_twr_active &&
         (session_id != s_fira_cur_session_id ||
          short_addr != s_fira_cur_short_addr ||
-         block_duration_ms != s_fira_cur_block_ms))
+         block_duration_ms != s_fira_cur_block_ms ||
+         dual_base != s_fira_cur_dual_base))
     {
         s_fira_reconfig_pending = true;
     }
 }
 
+void vota_fira_set_assigned_slot_ex(uint32_t session_id, uint16_t short_addr, uint32_t block_duration_ms)
+{
+    vota_fira_set_assigned_slot_dual(session_id, short_addr, block_duration_ms, s_fira_req_dual_base);
+}
+
 void vota_fira_set_assigned_slot(uint32_t session_id, uint16_t short_addr)
 {
-    vota_fira_set_assigned_slot_ex(session_id, short_addr, s_fira_req_block_ms);
+    vota_fira_set_assigned_slot_dual(session_id, short_addr, s_fira_req_block_ms, s_fira_req_dual_base);
 }
 
 uint32_t vota_fira_get_block_duration_ms(void)
@@ -223,16 +241,19 @@ void vota_fira_twr_enter(void)
     uint32_t sid    = s_fira_req_session_id;
     uint16_t addr   = s_fira_req_short_addr;
     uint32_t blk_ms = s_fira_req_block_ms;
+    bool     dual   = s_fira_req_dual_base;
+    uint32_t sid2   = dual ? (sid + VOTA_FIRA_BASE2_SESSION_OFFSET) : 0U;
     s_fira_reconfig_pending = false;
 
-    s_fira_twr_active = fira_vota_start_ex(sid, addr, blk_ms, true);
+    s_fira_twr_active = fira_vota_start_dual(sid, sid2, addr, blk_ms, true);
     if (s_fira_twr_active)
     {
         s_fira_cur_session_id = sid;
         s_fira_cur_short_addr = addr;
         s_fira_cur_block_ms   = blk_ms;
-        SEGGER_RTT_printf(0, "[FIRA_DHCP] started sid=%lu addr=0x%04X block=%lums (1-to-N)\r\n",
-                          (unsigned long)sid, (unsigned)addr, (unsigned long)blk_ms);
+        s_fira_cur_dual_base  = dual;
+        SEGGER_RTT_printf(0, "[FIRA_DHCP] started sid=%lu sid2=%lu addr=0x%04X block=%lums (1-to-N)\r\n",
+                          (unsigned long)sid, (unsigned long)sid2, (unsigned)addr, (unsigned long)blk_ms);
     }
 }
 
@@ -257,6 +278,7 @@ void vota_fira_twr_exit(void)
 {
     bool was_fira_active = s_fira_twr_active;
     s_fira_reconfig_pending = false;
+    s_last_good_round_valid = false;
 
     if (s_fira_twr_active)
     {
@@ -276,12 +298,14 @@ void vota_fira_twr_exit(void)
     }
 }
 
-/* Session-level TDM: pause FiRa RESPF briefly, transmit one raw UL-TDoA frame, then resume FiRa.
+/* Session-level TDM: pause FiRa RESPF briefly, transmit one raw UL-TDoA frame,
+ * then phase-locked sleep until just before the Base's next Poll before resuming FiRa.
  * Must be called from vota_main_task (single owner of UWB hardware). */
 void vota_fira_twr_send_ultdoa(uint32_t elapsed_ms)
 {
     static uint32_t s_tdm_cnt = 0;
     bool resume_fira = s_fira_twr_active;
+    uint32_t sleep_ms = 0U;
 
     if (s_fira_twr_active)
     {
@@ -295,6 +319,31 @@ void vota_fira_twr_send_ultdoa(uint32_t elapsed_ms)
 
     if (resume_fira)
     {
+        uint32_t blk_ms = s_fira_req_block_ms;
+        /* SESSION_INFO_NTF fires ~50ms after Poll start (25 slots * 2ms);
+         * reserve ~35ms for fira_vota_start_ex() + DW3000 crystal settle -> wake_lead_ms = 85ms. */
+        const uint32_t wake_lead_ms = 85U;
+        if (!s_fira_req_dual_base && s_last_good_round_valid && blk_ms >= 200U && blk_ms > wake_lead_ms)
+        {
+            TickType_t now_tick = xTaskGetTickCount();
+            uint32_t since_ntf_ms = (uint32_t)(((uint64_t)(now_tick - (TickType_t)s_last_good_round_tick) * 1000ULL) / configTICK_RATE_HZ);
+            if (since_ntf_ms < (blk_ms * 4U))
+            {
+                uint32_t target_ms = blk_ms - wake_lead_ms;
+                while (target_ms <= (since_ntf_ms + 15U))
+                {
+                    target_ms += blk_ms;
+                }
+                uint32_t candidate_sleep = target_ms - since_ntf_ms;
+                if (candidate_sleep >= 20U && candidate_sleep <= (blk_ms + 100U))
+                {
+                    sleep_ms = candidate_sleep;
+                    dwt_entersleep(DWT_DW_IDLE);
+                    vTaskDelay(pdMS_TO_TICKS(sleep_ms));
+                }
+            }
+        }
+
         if (s_qplat_active)
         {
             qplatform_deinit();
@@ -302,22 +351,25 @@ void vota_fira_twr_send_ultdoa(uint32_t elapsed_ms)
         }
         uint32_t sid    = s_fira_req_session_id;
         uint16_t addr   = s_fira_req_short_addr;
-        uint32_t blk_ms = s_fira_req_block_ms;
+        bool     dual   = s_fira_req_dual_base;
+        uint32_t sid2   = dual ? (sid + VOTA_FIRA_BASE2_SESSION_OFFSET) : 0U;
         s_fira_reconfig_pending = false;
-        s_fira_twr_active = fira_vota_start_ex(sid, addr, blk_ms, true);
+        s_last_good_round_valid = false;
+        s_fira_twr_active = fira_vota_start_dual(sid, sid2, addr, blk_ms, true);
         if (s_fira_twr_active)
         {
             s_fira_cur_session_id = sid;
             s_fira_cur_short_addr = addr;
             s_fira_cur_block_ms   = blk_ms;
+            s_fira_cur_dual_base  = dual;
         }
         s_tdm_cnt++;
-        SEGGER_RTT_printf(0, "[TWR_TDM] #%lu sid=%lu addr=0x%04X heap=%u min=%u ok=%d\r\n",
+        SEGGER_RTT_printf(0, "[TWR_TDM] #%lu sid=%lu addr=0x%04X sleep=%lums heap=%u ok=%d\r\n",
                           (unsigned long)s_tdm_cnt,
                           (unsigned long)sid,
                           (unsigned)addr,
+                          (unsigned long)sleep_ms,
                           (unsigned)xPortGetFreeHeapSize(),
-                          (unsigned)xPortGetMinimumEverFreeHeapSize(),
                           s_fira_twr_active ? 1 : 0);
     }
     else

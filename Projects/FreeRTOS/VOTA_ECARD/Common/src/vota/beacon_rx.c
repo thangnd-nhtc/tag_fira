@@ -5,8 +5,9 @@
 static bool beacon_rx_ack  = false;
 static uint8_t beacon_rx_type = 0; // 0: Mismatch | 1: Specific Match (Target/MAC) | 2: Broadcast Match.
 
-#define FIRA_DHCP_OFFER_WAIT_MS  1500U
-#define BCN_FIRA_VAL_MULTI_OFFER 0xFEU
+#define FIRA_DHCP_OFFER_WAIT_MS       1500U
+#define BCN_FIRA_VAL_MULTI_OFFER      0xFEU
+#define BCN_FIRA_VAL_MULTI_OFFER_DUAL 0xFDU
 static TickType_t s_fira_dhcp_ack_tick = 0;
 static bool       s_fira_dhcp_ack_sent = false;
 
@@ -693,17 +694,18 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
                         {
                             #if (DEVICE == VOTA_ECARD)
 
-                                /* 0) Simultaneous Dual-Tag Broadcast Offer + Discover + Keepalive (id_des = FF..FF, value = 0xFE):
+                                /* 0) Simultaneous Dual-Tag Broadcast Offer + Discover + Keepalive (id_des = FF..FF, value = 0xFE or 0xFD Dual-Base):
                                  *    - Slot A: id_src[0..1] = Tag_A_MAC[3..4], id_src[2] = dhcp_val_A
                                  *    - Slot B: id_src[3..4] = Tag_B_MAC[3..4], (uint8_t)measured_rssi = dhcp_val_B */
-                                if (beacon_rx_type == 2 && value == BCN_FIRA_VAL_MULTI_OFFER)
+                                if (beacon_rx_type == 2 && (value == BCN_FIRA_VAL_MULTI_OFFER || value == BCN_FIRA_VAL_MULTI_OFFER_DUAL))
                                 {
-                                    uint32_t sid    = 0U;
-                                    uint16_t addr   = 0U;
-                                    uint32_t blk_ms = VOTA_FIRA_BLOCK_DURATION_MS;
-                                    bool matched    = false;
-                                    uint8_t val_a   = beacon_frame_recv.id_src[2];
-                                    uint8_t val_b   = (uint8_t)beacon_frame_recv.measured_rssi;
+                                    uint32_t sid       = 0U;
+                                    uint16_t addr      = 0U;
+                                    uint32_t blk_ms    = VOTA_FIRA_BLOCK_DURATION_MS;
+                                    bool     dual_base = (value == BCN_FIRA_VAL_MULTI_OFFER_DUAL);
+                                    bool     matched   = false;
+                                    uint8_t  val_a     = beacon_frame_recv.id_src[2];
+                                    uint8_t  val_b     = (uint8_t)beacon_frame_recv.measured_rssi;
 
                                     if (beacon_frame_recv.id_src[0] == ID_MAC_FRAME[3] &&
                                         beacon_frame_recv.id_src[1] == ID_MAC_FRAME[4] &&
@@ -725,14 +727,14 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
 
                                         if (REF_STATE == STATE_DEFAULT)
                                         {
-                                            vota_fira_set_assigned_slot_ex(sid, addr, blk_ms);
+                                            vota_fira_set_assigned_slot_dual(sid, addr, blk_ms, dual_base);
                                             STATE = STATE_FIRA;
                                             time_out_fira = 0;
                                         }
                                         else if (REF_STATE == STATE_FIRA || STATE == STATE_FIRA)
                                         {
                                             time_out_fira = 0;
-                                            vota_fira_set_assigned_slot_ex(sid, addr, blk_ms);
+                                            vota_fira_set_assigned_slot_dual(sid, addr, blk_ms, dual_base);
                                         }
                                     }
                                     else if ((REF_STATE == STATE_FIRA || STATE == STATE_FIRA) && abs(rssi_beacon_rev) < 92)
@@ -804,12 +806,20 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
                                 /* 2) Unicast BLE DHCP Offer (id_des = ID_MAC_FRAME/ID_TAG_FRAME, value = [sess_idx<<4 | slot 1..8]) */
                                 else if (beacon_rx_type == 1 && is_fira_dhcp_val)
                                 {
-                                    uint32_t sid      = VOTA_FIRA_BASE_SESSION_ID + (uint32_t)((value >> 4) & 0x0FU);
-                                    uint16_t addr     = (uint16_t)(value & 0x0FU);
-                                    uint8_t  blk_code = (uint8_t)beacon_frame_recv.measured_rssi;
-                                    uint32_t blk_ms   = (blk_code >= 4U && blk_code <= 120U)
-                                                        ? ((uint32_t)blk_code * 25U)
-                                                        : VOTA_FIRA_BLOCK_DURATION_MS;
+                                    uint32_t sid       = VOTA_FIRA_BASE_SESSION_ID + (uint32_t)((value >> 4) & 0x0FU);
+                                    uint16_t addr      = (uint16_t)(value & 0x0FU);
+                                    uint8_t  blk_code  = (uint8_t)beacon_frame_recv.measured_rssi;
+                                    bool     dual_base = false;
+                                    uint32_t blk_ms    = VOTA_FIRA_BLOCK_DURATION_MS;
+                                    if (blk_code >= 68U && blk_code <= 126U)
+                                    {
+                                        dual_base = true;
+                                        blk_ms    = (uint32_t)(blk_code - 64U) * 25U;
+                                    }
+                                    else if (blk_code >= 4U && blk_code <= 62U)
+                                    {
+                                        blk_ms = (uint32_t)blk_code * 25U;
+                                    }
 
                                     s_fira_dhcp_ack_sent = false;
                                     /* Jump into STATE_FIRA immediately without 1s Offer ACK stall;
@@ -818,14 +828,14 @@ static bool process_state_cmd(uint8_t cmd_pos, uint8_t value)
 
                                     if (REF_STATE == STATE_DEFAULT)
                                     {
-                                        vota_fira_set_assigned_slot_ex(sid, addr, blk_ms);
+                                        vota_fira_set_assigned_slot_dual(sid, addr, blk_ms, dual_base);
                                         STATE = STATE_FIRA;
                                         time_out_fira = 0;
                                     }
                                     else if (REF_STATE == STATE_FIRA || STATE == STATE_FIRA)
                                     {
                                         time_out_fira = 0;
-                                        vota_fira_set_assigned_slot_ex(sid, addr, blk_ms);
+                                        vota_fira_set_assigned_slot_dual(sid, addr, blk_ms, dual_base);
                                     }
                                 }
                                 /* 3) Unicast legacy direct start (value = 0xFF -> Session 42, slot 1) */

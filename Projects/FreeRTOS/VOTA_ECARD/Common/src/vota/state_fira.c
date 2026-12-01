@@ -7,8 +7,13 @@ extern void vota_fira_twr_enter(void);
 extern void vota_fira_twr_exit(void);
 extern void vota_fira_twr_send_ultdoa(uint32_t elapsed_ms);
 extern bool vota_is_fira_twr_active(void);
+extern void vota_fira_mark_good_round(uint32_t tick_now);
+extern uint32_t fira_vota_poll_dual_session(bool is_moving);
+extern bool fira_vota_needs_immediate_poll(void);
+extern void vota_main_task_wake(void);
 
 volatile uint32_t time_out_fira = 0;
+static volatile uint32_t s_fira_recommended_wait_ms = 500U;
 
 static volatile bool       s_fira_ul_tx_due        = false;
 static volatile uint16_t   s_fira_ul_elapsed_ms    = 0;
@@ -29,6 +34,7 @@ static volatile uint8_t    s_fira_good_since_start = 0;
 void fira_vota_on_session_stopped(void)
 {
     s_fira_inband_stopped = true;
+    vota_main_task_wake();
 }
 
 void fira_vota_on_ranging_round_done(bool ok)
@@ -40,11 +46,23 @@ void fira_vota_on_ranging_round_done(bool ok)
         /* Authenticated UWB ranging with DK-05 proves Base presence; refresh lease timer
          * so BLE packet loss or Windows BLE throttling never drops an active Tag! */
         time_out_fira = 0;
+        vota_fira_mark_good_round((uint32_t)s_fira_last_round_tick);
         if (s_fira_good_since_start < 255U)
         {
             s_fira_good_since_start++;
         }
     }
+    /* Only wake vota_main_task when a Dual-Base burst switch or UL-TDoA TX is actually due —
+     * avoids unnecessary CPU wakeups during phase-locked Deep-Sleep rounds! */
+    if (fira_vota_needs_immediate_poll() || s_fira_ul_tx_due)
+    {
+        vota_main_task_wake();
+    }
+}
+
+uint32_t fira_get_recommended_wait_ms(void)
+{
+    return s_fira_recommended_wait_ms;
 }
 
 bool fira_is_ul_tx_due(void)
@@ -121,6 +139,8 @@ void handle_FiraState(void)
         }
         s_fira_enter_retries = 0;
     }
+
+    s_fira_recommended_wait_ms = fira_vota_poll_dual_session(flag.motion);
 
 #if FIRA_UL_TDOA_ENABLE
     if (s_fira_ul_tx_due)

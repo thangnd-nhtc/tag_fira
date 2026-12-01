@@ -180,7 +180,9 @@ static void vota_main_task(void *pvParameters)
         }
         else if (REF_STATE == STATE_FIRA)
         {
-            wait_ms = 250U;
+            extern uint32_t fira_get_recommended_wait_ms(void);
+            wait_ms = fira_get_recommended_wait_ms();
+            if (wait_ms < 4U) wait_ms = 4U;
         }
         else if (REF_STATE == STATE_AIRPLAN || REF_STATE == STATE_ECO)
         {
