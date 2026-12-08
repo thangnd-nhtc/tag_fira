@@ -286,8 +286,11 @@ void vota_fira_twr_exit(void)
         s_fira_twr_active = false;
     }
 
-    LED1_OFF();
-    LED2_OFF();
+    if (flag.charge == 0 && !flag.uart.led)
+    {
+        LED1_OFF();
+        LED2_OFF();
+    }
 
     /* Always restore SPI3 + raw UL-TDoA configuration even if fira_vota_start() failed
      * after qplatform_deinit() left s_qplat_active == false. */
