@@ -29,6 +29,7 @@ add_library(vota STATIC
     state_airplan.c
     state_twr.c
     state_fira.c
+    dltdoa_rx.c
     ${VOTA_SDK}/components/ble/nrf_ble_scan/nrf_ble_scan.c
     ${VOTA_SDK}/components/ble/common/ble_advdata.c
     ${VOTA_SDK}/modules/nrfx/drivers/src/nrfx_saadc.c

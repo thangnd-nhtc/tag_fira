@@ -54,6 +54,7 @@ void ble_scan_control(bool enable);
 
 void advertising_init(void);
 void advertising_send(beacon_frame_t * m_beacon_packet);
+void advertising_send_burst(beacon_frame_t * m_beacon_packet, uint8_t max_evts, uint16_t interval_ms);
 
 //***********************************
 

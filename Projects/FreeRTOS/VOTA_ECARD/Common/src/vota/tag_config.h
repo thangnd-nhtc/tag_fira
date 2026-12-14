@@ -42,4 +42,12 @@
 #define FIRA_UL_TDOA_INTERVAL_MS 15000
 #define FIRA_TIMEOUT_MS          25000
 
+/* Standalone FiRa 2.0 DL-TDoA Passive RX Listener (piggyback on 4x QM35 Bases):
+ *   1 = boot directly into DL-TDoA RX Phase 1 + Phase 2 mode
+ *   0 = 100% original VOTA_ECARD firmware behavior */
+#define VOTA_DLTDOA_RX_TEST      1
+#define DLTDOA_BLOCK_SKIP        0U  /* 0 = 4 Hz (250ms), 1 = 2 Hz (500ms), 3 = 1 Hz (1s) */
+#define DLTDOA_SLEEP_ENABLE      1   /* 1 = DW3000 deep sleep + FreeRTOS sleep between blocks */
+#define DLTDOA_BLE_TX_ENABLE     1   /* 1 = broadcast solved (x,y) via non-connectable BLE adv */
+
 #endif // TAG_CONFIG_H__

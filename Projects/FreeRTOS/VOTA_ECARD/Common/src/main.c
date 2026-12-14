@@ -31,6 +31,7 @@
 #include "vota/wdt_timer.h"
 #include "vota/state_machine.h"
 #include "vota/timer_millis.h"
+#include "vota/dltdoa_rx.h"
 
 #include "reporter.h"
 
@@ -124,7 +125,11 @@ static void vota_main_task(void *pvParameters)
     flash_init();
     SEGGER_RTT_printf(0, "[VOTA] flash_init ok\r\n");
 
+#if VOTA_DLTDOA_RX_TEST
+    uwb_config_init_no_sleep();
+#else
     uwb_config_init();
+#endif
     SEGGER_RTT_printf(0, "[VOTA] uwb_config_init ok\r\n");
 
     led_init();
@@ -132,23 +137,31 @@ static void vota_main_task(void *pvParameters)
     vTaskDelay(pdMS_TO_TICKS(150));
     LED1_OFF(); LED2_OFF();
 
+#if !VOTA_DLTDOA_RX_TEST
     button_init();
     charger_pin_init();
     lis2_init();
     batt_saadc_init();
 
     scan_ble_default_init();
+#endif
     advertising_init();
     SEGGER_RTT_printf(0, "[VOTA] ble init ok\r\n");
 
+#if !VOTA_DLTDOA_RX_TEST
     wakeup_timer_init();
+#endif
 
     get_mac_id_from_chip(ID_MAC_FRAME);
 
     nrf_gpio_cfg_input(EN_UART, NRF_GPIO_PIN_PULLUP);
 
     wdt_init();
-#if VOTA_TEST_ALWAYS_FIRA
+#if VOTA_DLTDOA_RX_TEST
+    vTaskDelay(pdMS_TO_TICKS(50));
+    SEGGER_RTT_printf(0, "[VOTA] TEST MODE: FiRa 2.0 DL-TDoA RX Listener (Phase 1+2)\r\n");
+    dltdoa_rx_init();
+#elif VOTA_TEST_ALWAYS_FIRA
     STATE = STATE_FIRA;
     SEGGER_RTT_printf(0, "[VOTA] TEST MODE: ALWAYS STATE_FIRA (FiRa 2.0 RESPF)\r\n");
 #endif
@@ -158,6 +171,10 @@ static void vota_main_task(void *pvParameters)
     {
         uart_handle_check();
         SEGGER_RTT_RX();
+#if VOTA_DLTDOA_RX_TEST
+        dltdoa_rx_step();
+        continue;
+#endif
         handle_State_Loop();
 
         if (STATE != REF_STATE)

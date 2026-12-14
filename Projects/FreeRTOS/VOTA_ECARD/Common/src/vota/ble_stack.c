@@ -175,6 +175,44 @@ void advertising_send(beacon_frame_t * m_beacon_packet)
     }
 }
 
+void advertising_send_burst(beacon_frame_t * m_beacon_packet, uint8_t max_evts, uint16_t interval_ms)
+{
+    ble_advdata_t advdata;
+    ble_advdata_manuf_data_t manuf_specific_data;
+    ble_gap_adv_params_t burst_params;
+    uint8_t flags = BLE_GAP_ADV_FLAG_BR_EDR_NOT_SUPPORTED;
+
+    if (interval_ms < 20U) interval_ms = 20U;
+    if (max_evts == 0U)    max_evts = 1U;
+
+    memset(&advdata, 0, sizeof(advdata));
+    sd_ble_gap_adv_stop(m_adv_handle);
+
+    manuf_specific_data.company_identifier = APP_COMPANY_IDENTIFIER;
+    manuf_specific_data.data.p_data        = ((uint8_t *)m_beacon_packet) + 2;
+    manuf_specific_data.data.size          = sizeof(beacon_frame_t) - 2;
+
+    advdata.name_type             = BLE_ADVDATA_NO_NAME;
+    advdata.flags                 = flags;
+    advdata.p_manuf_specific_data = &manuf_specific_data;
+
+    m_adv_data.adv_data.len = BLE_GAP_ADV_SET_DATA_SIZE_MAX;
+    if (ble_advdata_encode(&advdata, m_adv_data.adv_data.p_data, &m_adv_data.adv_data.len) != NRF_SUCCESS)
+    {
+        return;
+    }
+
+    burst_params              = m_adv_params;
+    burst_params.interval     = MSEC_TO_UNITS(interval_ms, UNIT_0_625_MS);
+    burst_params.duration     = 0;
+    burst_params.max_adv_evts = max_evts;
+
+    if (sd_ble_gap_adv_set_configure(&m_adv_handle, &m_adv_data, &burst_params) == NRF_SUCCESS)
+    {
+        (void)sd_ble_gap_adv_start(m_adv_handle, APP_BLE_CONN_CFG_TAG);
+    }
+}
+
 /*
 ======================================================
 ================== BLE SCAN HANDLE ===================
