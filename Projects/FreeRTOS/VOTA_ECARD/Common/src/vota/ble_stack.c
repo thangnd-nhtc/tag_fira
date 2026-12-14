@@ -120,6 +120,16 @@ void advertising_init(void)
         sd_nvic_SystemReset();
     }
     vota_printf(">>> [BLE_ADV]: GAP_ADV_SET_CONFIG SUCCESSFULL <<<\n");
+
+    err_code = sd_ble_gap_tx_power_set(BLE_GAP_TX_POWER_ROLE_ADV, m_adv_handle, BLE_ADV_TX_POWER_DBM);
+    if (err_code == NRF_SUCCESS)
+    {
+        vota_printf(">>> [BLE_ADV]: TX_POWER = +%d dBm <<<\n", (int)BLE_ADV_TX_POWER_DBM);
+    }
+    else
+    {
+        vota_printf(">>> [BLE_ADV]: TX_POWER SET FAIL (0x%X) <<<\n", (unsigned int)err_code);
+    }
 }
 
 
@@ -209,6 +219,7 @@ void advertising_send_burst(beacon_frame_t * m_beacon_packet, uint8_t max_evts, 
 
     if (sd_ble_gap_adv_set_configure(&m_adv_handle, &m_adv_data, &burst_params) == NRF_SUCCESS)
     {
+        (void)sd_ble_gap_tx_power_set(BLE_GAP_TX_POWER_ROLE_ADV, m_adv_handle, BLE_ADV_TX_POWER_DBM);
         (void)sd_ble_gap_adv_start(m_adv_handle, APP_BLE_CONN_CFG_TAG);
     }
 }

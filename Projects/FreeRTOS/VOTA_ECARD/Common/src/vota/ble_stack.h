@@ -27,6 +27,7 @@
 
 #define NON_CONNECTABLE_ADV_INTERVAL    MSEC_TO_UNITS(100, UNIT_0_625_MS)  /**< The advertising interval for non-connectable advertisement (100 ms). This value can vary between 100ms to 10.24s). */
 #define APP_COMPANY_IDENTIFIER          0x0059                             /**< Company identifier for Nordic Semiconductor ASA. as per www.bluetooth.org. */
+#define BLE_ADV_TX_POWER_DBM            8                                  /**< Max BLE TX power on nRF52833 / ISP3080 (+8 dBm). */
 
 //***********************************
 

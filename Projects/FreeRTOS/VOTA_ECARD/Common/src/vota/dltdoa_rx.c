@@ -30,6 +30,7 @@
 #include "beacon_frame.h"
 #include "uwb_frame.h"
 #include "wdt_timer.h"
+#include "lis2de12_lib.h"
 #include "SEGGER_RTT.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -1357,6 +1358,159 @@ bool dltdoa_solve_tdoa_2d(const dltdoa_meas_t *meas, uint8_t count,
 }
 
 /* =========================================================================
+ * IMU-Assisted Adaptive 2D Constant-Velocity Kalman Filter (ZUPT + RMS R)
+ * Ported 1:1 from iPhone DLTDOASolver.swift AdaptiveKalmanPositionFilter
+ * ========================================================================= */
+
+typedef struct
+{
+    double pos;
+    double vel;
+    double p00;
+    double p01;
+    double p11;
+} dltdoa_kalman_axis_t;
+
+typedef struct
+{
+    dltdoa_kalman_axis_t ax;
+    dltdoa_kalman_axis_t ay;
+    bool                 initialized;
+} dltdoa_kalman_2d_t;
+
+static void kalman_axis_init(dltdoa_kalman_axis_t *a, double pos)
+{
+    a->pos = pos;
+    a->vel = 0.0;
+    a->p00 = 0.25;
+    a->p01 = 0.0;
+    a->p11 = 0.25;
+}
+
+static void kalman_axis_predict(dltdoa_kalman_axis_t *a, double dt, double sigma_accel, double vel_damping)
+{
+    a->pos += a->vel * dt;
+    a->vel *= vel_damping;
+
+    double dt2 = dt * dt;
+    double dt3 = dt2 * dt;
+    double dt4 = dt2 * dt2;
+    double q   = sigma_accel * sigma_accel;
+
+    double n00 = a->p00 + 2.0 * dt * a->p01 + dt2 * a->p11 + q * (dt4 * 0.25);
+    double n01 = vel_damping * (a->p01 + dt * a->p11) + q * (dt3 * 0.5);
+    double n11 = (vel_damping * vel_damping) * a->p11 + q * dt2;
+
+    a->p00 = (n00 > 1e-6) ? n00 : 1e-6;
+    a->p01 = n01;
+    a->p11 = (n11 > 1e-6) ? n11 : 1e-6;
+}
+
+static void kalman_axis_update(dltdoa_kalman_axis_t *a, double z, double r_var, double max_speed)
+{
+    double s = a->p00 + r_var;
+    if (s < 1e-6)
+    {
+        s = 1e-6;
+    }
+    double k0    = a->p00 / s;
+    double k1    = a->p01 / s;
+    double innov = z - a->pos;
+
+    a->pos += k0 * innov;
+    double v = a->vel + k1 * innov;
+    if (v > max_speed)
+    {
+        v = max_speed;
+    }
+    else if (v < -max_speed)
+    {
+        v = -max_speed;
+    }
+    a->vel = v;
+
+    double one_minus_k0 = 1.0 - k0;
+    if (one_minus_k0 < 1e-6)
+    {
+        one_minus_k0 = 1e-6;
+    }
+    double new_p00 = one_minus_k0 * a->p00;
+    double new_p01 = one_minus_k0 * a->p01;
+    double new_p11 = a->p11 - k1 * a->p01;
+
+    a->p00 = new_p00;
+    a->p01 = new_p01;
+    a->p11 = (new_p11 > 1e-6) ? new_p11 : 1e-6;
+}
+
+static void kalman_2d_reset(dltdoa_kalman_2d_t *kf)
+{
+    memset(kf, 0, sizeof(*kf));
+}
+
+static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
+                             double meas_x, double meas_y,
+                             double rms_m, uint8_t anchor_count,
+                             double dt_s, bool is_stationary,
+                             double *out_x, double *out_y)
+{
+    if (!kf->initialized || dt_s > 2.5)
+    {
+        kalman_axis_init(&kf->ax, meas_x);
+        kalman_axis_init(&kf->ay, meas_y);
+        kf->initialized = true;
+        *out_x = meas_x;
+        *out_y = meas_y;
+        return;
+    }
+
+    double dt = dt_s;
+    if (dt < 0.05)
+    {
+        dt = 0.05;
+    }
+    else if (dt > 1.0)
+    {
+        dt = 1.0;
+    }
+
+    /* 1. IMU-adaptive process noise Q and velocity damping (ZUPT when still) */
+    double sigma_a     = is_stationary ? 0.05 : 0.90;
+    double vel_damping = is_stationary ? 0.25 : 0.85;
+    double max_speed   = is_stationary ? 0.50 : 2.40;
+
+    kalman_axis_predict(&kf->ax, dt, sigma_a, vel_damping);
+    kalman_axis_predict(&kf->ay, dt, sigma_a, vel_damping);
+
+    /* 2. RMS + anchor-count adaptive measurement noise R + 3.5-sigma Mahalanobis gate */
+    double sigma_base = (anchor_count >= 4U) ? 0.22 : 0.38;
+    double sigma_meas = sigma_base + 0.8 * rms_m;
+    if (sigma_meas < sigma_base)
+    {
+        sigma_meas = sigma_base;
+    }
+    else if (sigma_meas > 1.4)
+    {
+        sigma_meas = 1.4;
+    }
+    double r_base = sigma_meas * sigma_meas;
+
+    double dx = meas_x - kf->ax.pos;
+    double dy = meas_y - kf->ay.pos;
+    double sx = kf->ax.p00 + r_base;
+    double sy = kf->ay.p00 + r_base;
+    double nis_2d = (dx * dx) / ((sx > 1e-6) ? sx : 1e-6)
+                  + (dy * dy) / ((sy > 1e-6) ? sy : 1e-6);
+    double r_eff = (nis_2d > 12.25) ? (r_base * 9.0) : r_base; /* 3.5^2 = 12.25 */
+
+    kalman_axis_update(&kf->ax, meas_x, r_eff, max_speed);
+    kalman_axis_update(&kf->ay, meas_y, r_eff, max_speed);
+
+    *out_x = kf->ax.pos;
+    *out_y = kf->ay.pos;
+}
+
+/* =========================================================================
  * Firmware Runtime (QM33 / DW3000 RX, Phase 2 Scheduler & BLE Broadcast)
  * ========================================================================= */
 #ifndef DLTDOA_HOST_TEST
@@ -1399,9 +1553,15 @@ static dltdoa_sched_state_e  s_sched_state = DLTDOA_STATE_ACQUIRE;
 
 static double                s_cfo_scale = 1.0;
 static bool                  s_has_cfo = false;
-static bool                  s_has_ema = false;
-static double                s_ema_x = 0.0;
-static double                s_ema_y = 0.0;
+static dltdoa_kalman_2d_t    s_kalman;
+static TickType_t            s_last_fix_tick = 0;
+
+/* LIS2DE12 HPF IMU ZUPT state (matches iPhone 45 mg / 400 ms stationary holdoff) */
+#define DLTDOA_IMU_MOVE_THS_MG   48
+#define DLTDOA_IMU_ZUPT_HOLD_MS  450U
+static bool                  s_imu_available = false;
+static TickType_t            s_last_motion_tick = 0;
+static int16_t               s_last_acc_mg = 0;
 
 static TickType_t            s_last_poll_tick = 0;
 static TickType_t            s_last_ble_tx_tick = 0;
@@ -1429,6 +1589,28 @@ static dwt_config_t s_dltdoa_uwb_cfg = {
     .stsLength      = DWT_STS_LEN_64,
     .pdoaMode       = DWT_PDOA_M0,
 };
+
+static bool dltdoa_imu_poll_stationary(void)
+{
+    if (!s_imu_available)
+    {
+        return false;
+    }
+
+    TickType_t now = xTaskGetTickCount();
+    int16_t acc_mg = 0;
+    bool latched = false;
+    if (lis2_poll_motion_mg(&acc_mg, &latched))
+    {
+        s_last_acc_mg = acc_mg;
+        if (latched || acc_mg >= DLTDOA_IMU_MOVE_THS_MG)
+        {
+            s_last_motion_tick = now;
+        }
+    }
+
+    return ((now - s_last_motion_tick) >= pdMS_TO_TICKS(DLTDOA_IMU_ZUPT_HOLD_MS));
+}
 
 static void anchor_cache_update(uint16_t mac, int32_t x_mm, int32_t y_mm, int32_t z_mm)
 {
@@ -1738,12 +1920,12 @@ static void round_finish_and_solve(void)
         DLTDOA_LOG("\r\n");
     }
 
-    /* Initial guess: last EMA fix or centroid of participating anchors */
+    /* Initial guess: last Kalman fix or centroid of participating anchors */
     double init_x = 0.0, init_y = 0.0;
-    if (s_has_ema)
+    if (s_kalman.initialized)
     {
-        init_x = s_ema_x;
-        init_y = s_ema_y;
+        init_x = s_kalman.ax.pos;
+        init_y = s_kalman.ay.pos;
     }
     else
     {
@@ -1768,32 +1950,31 @@ static void round_finish_and_solve(void)
     if (dltdoa_solve_tdoa_2d(s_round.meas, s_round.count, s_cfo_scale, DLTDOA_TAG_Z_M,
                              init_x, init_y, &x_m, &y_m, &rms_m))
     {
-        /* Reject 3-anchor mirror-root jumps (> 2.2 m away from established EMA) */
-        if (s_has_ema && s_round.count < 4U)
+        /* Reject 3-anchor mirror-root jumps (> 2.2 m away from established Kalman estimate) */
+        if (s_kalman.initialized && s_round.count < 4U)
         {
-            double jump = hypot(x_m - s_ema_x, y_m - s_ema_y);
+            double jump = hypot(x_m - s_kalman.ax.pos, y_m - s_kalman.ay.pos);
             if (jump > 2.2)
             {
                 return;
             }
         }
 
-        if (!s_has_ema)
-        {
-            s_ema_x = x_m;
-            s_ema_y = y_m;
-            s_has_ema = true;
-        }
-        else
-        {
-            double alpha = (s_round.count >= 4U) ? 0.45 : 0.25;
-            s_ema_x = alpha * x_m + (1.0 - alpha) * s_ema_x;
-            s_ema_y = alpha * y_m + (1.0 - alpha) * s_ema_y;
-        }
+        TickType_t now_tick = xTaskGetTickCount();
+        double dt_s = s_kalman.initialized
+                          ? ((double)(now_tick - s_last_fix_tick) * (double)portTICK_PERIOD_MS * 0.001)
+                          : 0.25;
+        s_last_fix_tick = now_tick;
+
+        bool is_stationary = dltdoa_imu_poll_stationary();
+        double filt_x = x_m;
+        double filt_y = y_m;
+        kalman_2d_update(&s_kalman, x_m, y_m, rms_m, s_round.count,
+                         dt_s, is_stationary, &filt_x, &filt_y);
 
         s_last_fix.valid        = true;
-        s_last_fix.x_m          = s_ema_x;
-        s_last_fix.y_m          = s_ema_y;
+        s_last_fix.x_m          = filt_x;
+        s_last_fix.y_m          = filt_y;
         s_last_fix.rms_m        = rms_m;
         s_last_fix.cfo_ppm      = (s_cfo_scale - 1.0) * 1e6;
         s_last_fix.anchor_count = s_round.count;
@@ -1801,16 +1982,18 @@ static void round_finish_and_solve(void)
         s_last_fix.round_idx    = s_round.round_idx;
         s_fix_total++;
 
-        int32_t x_cm   = (int32_t)lround(s_ema_x * 100.0);
-        int32_t y_cm   = (int32_t)lround(s_ema_y * 100.0);
+        int32_t x_cm   = (int32_t)lround(filt_x * 100.0);
+        int32_t y_cm   = (int32_t)lround(filt_y * 100.0);
         int32_t rms_cm = (int32_t)lround(rms_m * 100.0);
         int32_t cfo_x10 = (int32_t)lround(s_last_fix.cfo_ppm * 10.0);
+        const char *imu_str = !s_imu_available ? "OFF" : (is_stationary ? "ZUPT" : "MOVE");
 
-        DLTDOA_LOG("[DLTDOA] FIX #%lu blk=%u anc=%u fin=%u XY=(%ld,%ld)cm rms=%ldcm cfo=%ld.%ldppm\r\n",
+        DLTDOA_LOG("[DLTDOA] FIX #%lu blk=%u anc=%u fin=%u XY=(%ld,%ld)cm rms=%ldcm cfo=%ld.%ldppm imu=%s(%dmg)\r\n",
                    (unsigned long)s_fix_total, s_round.block_idx, s_round.count,
                    (unsigned)s_round.has_final,
                    (long)x_cm, (long)y_cm, (long)rms_cm,
-                   (long)(cfo_x10 / 10), (long)(labs(cfo_x10) % 10));
+                   (long)(cfo_x10 / 10), (long)(labs(cfo_x10) % 10),
+                   imu_str, (int)s_last_acc_mg);
 
         ble_broadcast_fix(&s_last_fix);
     }
@@ -1920,15 +2103,21 @@ void dltdoa_rx_init(void)
     memset(&s_last_fix, 0, sizeof(s_last_fix));
     round_reset();
 
-    s_sched_state   = DLTDOA_STATE_ACQUIRE;
-    s_cfo_scale     = 1.0;
-    s_has_cfo       = false;
-    s_has_ema       = false;
-    s_miss_count    = 0;
-    s_dump_count    = 0;
-    s_rx_good_total = 0;
-    s_rx_err_total  = 0;
-    s_fix_total     = 0;
+    s_sched_state      = DLTDOA_STATE_ACQUIRE;
+    s_cfo_scale        = 1.0;
+    s_has_cfo          = false;
+    kalman_2d_reset(&s_kalman);
+    s_last_fix_tick    = 0;
+    s_miss_count       = 0;
+    s_dump_count       = 0;
+    s_rx_good_total    = 0;
+    s_rx_err_total     = 0;
+    s_fix_total        = 0;
+
+    /* Initialize LIS2DE12 HPF accelerometer for Kalman ZUPT (safe non-blocking fallback) */
+    s_imu_available    = lis2_init_dltdoa();
+    s_last_motion_tick = xTaskGetTickCount();
+    s_last_acc_mg      = 0;
 
     /* Stop passive BLE scan so SoftDevice radio won't preempt 2 ms UWB slots */
     ble_scan_control(false);
@@ -1944,15 +2133,17 @@ void dltdoa_rx_init(void)
     dwt_configuresleep(DWT_CONFIG, DWT_PRES_SLEEP | DWT_WAKE_WUP | DWT_WAKE_CSN | DWT_SLP_EN);
     dltdoa_radio_apply_cfg();
 
-    DLTDOA_LOG("[DLTDOA] INIT OK: Ch%u Code=%u SFD=%u SP1 SID=0x%08lX Skip=%u Sleep=%u BLE=%u\r\n",
+    DLTDOA_LOG("[DLTDOA] INIT OK: Ch%u Code=%u SFD=%u SP1 SID=0x%08lX Skip=%u Sleep=%u BLE=%u IMU=%s Filter=Kalman2D+ZUPT\r\n",
                (unsigned)DLTDOA_CHANNEL, (unsigned)DLTDOA_PREAMBLE_CODE, (unsigned)DLTDOA_SFD_ID,
                (unsigned long)DLTDOA_SESSION_ID, (unsigned)DLTDOA_BLOCK_SKIP,
-               (unsigned)DLTDOA_SLEEP_ENABLE, (unsigned)DLTDOA_BLE_TX_ENABLE);
+               (unsigned)DLTDOA_SLEEP_ENABLE, (unsigned)DLTDOA_BLE_TX_ENABLE,
+               s_imu_available ? "LIS2DE12" : "NONE");
 }
 
 void dltdoa_rx_step(void)
 {
     dltdoa_feed_all_wdt();
+    (void)dltdoa_imu_poll_stationary();
 
     if (s_sched_state == DLTDOA_STATE_ACQUIRE)
     {

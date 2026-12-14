@@ -218,6 +218,10 @@ REGISTER: BDU 0 FS1 FS0 0 ST1 ST0 SIM
 void lis2_init(void);
 void lis2_timer_task(uint16_t timer_int_ms);
 
+/* Non-blocking LIS2DE12 init & silent HPF motion poll for DL-TDoA Kalman ZUPT */
+bool lis2_init_dltdoa(void);
+bool lis2_poll_motion_mg(int16_t *acc_mag_mg_out, bool *int_latched_out);
+
 //***********************************
 
 #endif // (DEVICE == VOTA_ECARD)
