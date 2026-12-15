@@ -403,8 +403,8 @@ bool lis2_init_dltdoa(void)
     (void)i2c_write(CTRL_REG3, 0x00);
     /* Latch INT1_SRC until read so motion during 235 ms sleep is preserved */
     (void)i2c_write(CTRL_REG5, 0x08);
-    /* 0x04 * 16 mg = 64 mg HPF linear acceleration threshold (gentle walk sensitivity) */
-    (void)i2c_write(REG_INT1_THS, 0x04);
+    /* 0x02 * 16 mg = 32 mg HPF linear acceleration threshold (smooth handheld walk sensitivity) */
+    (void)i2c_write(REG_INT1_THS, 0x02);
     (void)i2c_write(REG_INT1_DUR, 0x00);
     /* High-event on any axis (XH | YH | ZH) */
     (void)i2c_write(REG_INT1_CFG, 0x2A);
