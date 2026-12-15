@@ -8,9 +8,10 @@ NRF_BLE_SCAN_DEF(m_scan); /**< Scan module instance */
 ======================================================
 */
 
-static ble_gap_adv_params_t m_adv_params;                                  /**< Parameters to be passed to the stack when starting advertising. */
-static uint8_t              m_adv_handle = BLE_GAP_ADV_SET_HANDLE_NOT_SET; /**< Advertising handle used to identify an advertising set. */
-static uint8_t              m_enc_advdata[BLE_GAP_ADV_SET_DATA_SIZE_MAX];  /**< Buffer for storing an encoded advertising set. */
+static ble_gap_adv_params_t m_adv_params;                                     /**< Parameters to be passed to the stack when starting advertising. */
+static uint8_t              m_adv_handle = BLE_GAP_ADV_SET_HANDLE_NOT_SET;    /**< Advertising handle used to identify an advertising set. */
+static uint8_t              m_enc_advdata[2][BLE_GAP_ADV_SET_DATA_SIZE_MAX];  /**< Double buffer required by S140 sd_ble_gap_adv_set_configure(). */
+static uint8_t              m_adv_buf_idx = 0;
 
 /** @brief Structure holding the pointers to the encoded advertising data and scan response data.
  * This is passed to the BLE stack to update what the device broadcasts. */
@@ -18,7 +19,7 @@ static ble_gap_adv_data_t m_adv_data =
 {
     .adv_data =
     {
-        .p_data = m_enc_advdata,                /**< Pointer to the buffer where advertising data is stored. */
+        .p_data = m_enc_advdata[0],             /**< Pointer to the buffer where advertising data is stored. */
         .len    = BLE_GAP_ADV_SET_DATA_SIZE_MAX /**< Maximum length of the advertising data. */
     },
     .scan_rsp_data =
@@ -196,7 +197,7 @@ void advertising_send_burst(beacon_frame_t * m_beacon_packet, uint8_t max_evts, 
     if (max_evts == 0U)    max_evts = 1U;
 
     memset(&advdata, 0, sizeof(advdata));
-    sd_ble_gap_adv_stop(m_adv_handle);
+    (void)sd_ble_gap_adv_stop(m_adv_handle);
 
     manuf_specific_data.company_identifier = APP_COMPANY_IDENTIFIER;
     manuf_specific_data.data.p_data        = ((uint8_t *)m_beacon_packet) + 2;
@@ -206,7 +207,10 @@ void advertising_send_burst(beacon_frame_t * m_beacon_packet, uint8_t max_evts, 
     advdata.flags                 = flags;
     advdata.p_manuf_specific_data = &manuf_specific_data;
 
-    m_adv_data.adv_data.len = BLE_GAP_ADV_SET_DATA_SIZE_MAX;
+    /* Alternate S140 adv buffer pointer so SoftDevice never rejects in-place buffer reuse */
+    m_adv_buf_idx ^= 1U;
+    m_adv_data.adv_data.p_data = m_enc_advdata[m_adv_buf_idx];
+    m_adv_data.adv_data.len    = BLE_GAP_ADV_SET_DATA_SIZE_MAX;
     if (ble_advdata_encode(&advdata, m_adv_data.adv_data.p_data, &m_adv_data.adv_data.len) != NRF_SUCCESS)
     {
         return;
@@ -217,10 +221,25 @@ void advertising_send_burst(beacon_frame_t * m_beacon_packet, uint8_t max_evts, 
     burst_params.duration     = 0;
     burst_params.max_adv_evts = max_evts;
 
-    if (sd_ble_gap_adv_set_configure(&m_adv_handle, &m_adv_data, &burst_params) == NRF_SUCCESS)
+    ret_code_t err = sd_ble_gap_adv_set_configure(&m_adv_handle, &m_adv_data, &burst_params);
+    if (err != NRF_SUCCESS)
+    {
+        /* Retry once after explicit stop if previous burst event was still in flight */
+        (void)sd_ble_gap_adv_stop(m_adv_handle);
+        err = sd_ble_gap_adv_set_configure(&m_adv_handle, &m_adv_data, &burst_params);
+    }
+    if (err == NRF_SUCCESS)
     {
         (void)sd_ble_gap_tx_power_set(BLE_GAP_TX_POWER_ROLE_ADV, m_adv_handle, BLE_ADV_TX_POWER_DBM);
-        (void)sd_ble_gap_adv_start(m_adv_handle, APP_BLE_CONN_CFG_TAG);
+        ret_code_t start_err = sd_ble_gap_adv_start(m_adv_handle, APP_BLE_CONN_CFG_TAG);
+        if (start_err != NRF_SUCCESS && start_err != NRF_ERROR_INVALID_STATE)
+        {
+            vota_printf("[BLE_BURST] adv_start err=0x%X\n", (unsigned int)start_err);
+        }
+    }
+    else
+    {
+        vota_printf("[BLE_BURST] adv_cfg err=0x%X\n", (unsigned int)err);
     }
 }
 

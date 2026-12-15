@@ -37,6 +37,7 @@
 #include <deca_device_api.h>
 
 extern bool vota_uwb_ensure_awake(void);
+extern void reset_DWIC(void);
 
 #define DLTDOA_LOG(...)  SEGGER_RTT_printf(0, __VA_ARGS__)
 #else
@@ -1679,6 +1680,31 @@ static void dltdoa_radio_apply_cfg(void)
     dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
 }
 
+/**
+ * Guarantee DW3000/QM33110 is awake and responsive; if wakeup pin fails after deep sleep
+ * or SPI reads 0xFFFFFFFF, perform a hard DWIC reset and re-initialize radio + sleep config.
+ */
+static bool dltdoa_uwb_recover(const char *reason)
+{
+    if (vota_uwb_ensure_awake())
+    {
+        dltdoa_radio_apply_cfg();
+        return true;
+    }
+    DLTDOA_LOG("[DLTDOA] UWB_RECOVER (%s): hard reset_DWIC()...\r\n", reason);
+    reset_DWIC();
+    (void)dwt_initialise(DWT_DW_INIT);
+    if (vota_uwb_ensure_awake())
+    {
+        dwt_configuresleep(DWT_CONFIG, DWT_PRES_SLEEP | DWT_WAKE_WUP | DWT_WAKE_CSN | DWT_SLP_EN);
+        dltdoa_radio_apply_cfg();
+        DLTDOA_LOG("[DLTDOA] UWB_RECOVER OK\r\n");
+        return true;
+    }
+    DLTDOA_LOG("[DLTDOA] UWB_RECOVER FAILED\r\n");
+    return false;
+}
+
 static void round_reset(void)
 {
     memset(&s_round, 0, sizeof(s_round));
@@ -1810,8 +1836,8 @@ static void ble_broadcast_anchor_next(void)
     beacon_frame_send.minor.low_byte  = (uint8_t)(a->mac & 0xFFU);
     beacon_frame_send.measured_rssi   = -60;
 
-    /* 7-event burst @ 25ms (175ms total) so Windows passive BLE catches ~98% of packets */
-    advertising_send_burst(&beacon_frame_send, 7U, 25U);
+    /* 6-event burst @ 22ms (132ms total) finishes cleanly BEFORE DW3000 wakes at ~226ms */
+    advertising_send_burst(&beacon_frame_send, 6U, 22U);
 }
 
 static void ble_broadcast_fix(const dltdoa_fix_t *fix)
@@ -1864,8 +1890,8 @@ static void ble_broadcast_fix(const dltdoa_fix_t *fix)
     beacon_frame_send.minor.low_byte  = (uint8_t)(fix->block_idx & 0xFFU);
     beacon_frame_send.measured_rssi  = -60;
 
-    /* 7-event burst @ 25ms (175ms total) inside 250ms DW3000 sleep window -> ~3.5-4 Hz on PC */
-    advertising_send_burst(&beacon_frame_send, 7U, 25U);
+    /* 6-event burst @ 22ms (132ms total) finishes cleanly inside sleep window before DW3000 wake */
+    advertising_send_burst(&beacon_frame_send, 6U, 22U);
 #else
     (void)fix;
 #endif
@@ -2073,6 +2099,12 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
     while ((int32_t)(deadline - xTaskGetTickCount()) > 0)
     {
         uint32_t status = dwt_readsysstatuslo();
+        if (status == 0xFFFFFFFFU)
+        {
+            /* SPI floating (DW3000 still asleep or brownout) -> break immediately for recovery */
+            dltdoa_uwb_recover("spi_ff");
+            break;
+        }
         if (status & DWT_INT_RXFCG_BIT_MASK)
         {
             TickType_t rx_tick = xTaskGetTickCount();
@@ -2132,6 +2164,7 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
             {
                 dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
                 dwt_rxenable(DWT_START_RX_IMMEDIATE);
+                dltdoa_feed_all_wdt();
             }
         }
         else if (status & DLTDOA_RX_FATAL_ERR_MASK)
@@ -2214,8 +2247,10 @@ void dltdoa_rx_step(void)
 
     if (s_sched_state == DLTDOA_STATE_ACQUIRE)
     {
+        static uint8_t s_acq_empty = 0;
         if (poll_rx_window_ms(DLTDOA_ACQUIRE_SLICE_MS, true))
         {
+            s_acq_empty = 0;
             if (s_block_best.valid || s_round.has_poll)
             {
                 round_finish_and_solve();
@@ -2229,6 +2264,12 @@ void dltdoa_rx_step(void)
         }
         else
         {
+            s_acq_empty++;
+            if (s_acq_empty >= 15U)
+            {
+                s_acq_empty = 0;
+                dltdoa_uwb_recover("acquire_idle");
+            }
             static TickType_t s_hb_tick = 0;
             TickType_t now = xTaskGetTickCount();
             if ((now - s_hb_tick) >= pdMS_TO_TICKS(2000U))
@@ -2252,10 +2293,7 @@ void dltdoa_rx_step(void)
 #if DLTDOA_SLEEP_ENABLE
         dwt_entersleep(DWT_DW_IDLE);
         sleep_with_wdt(sleep_ms);
-        if (vota_uwb_ensure_awake())
-        {
-            dltdoa_radio_apply_cfg();
-        }
+        dltdoa_uwb_recover("post_sleep");
 #else
         sleep_with_wdt(sleep_ms);
 #endif
