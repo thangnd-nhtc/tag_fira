@@ -124,11 +124,9 @@ static void aes_key_expand(const uint8_t key[16], uint8_t rk[176])
     }
 }
 
-void dltdoa_aes128_ecb(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
+static void aes128_ecb_rk(const uint8_t rk[176], const uint8_t in[16], uint8_t out[16])
 {
-    uint8_t rk[176];
     uint8_t s[16];
-    aes_key_expand(key, rk);
 
     for (uint8_t i = 0; i < 16; i++)
     {
@@ -173,6 +171,13 @@ void dltdoa_aes128_ecb(const uint8_t key[16], const uint8_t in[16], uint8_t out[
     }
 
     memcpy(out, s, 16);
+}
+
+void dltdoa_aes128_ecb(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
+{
+    uint8_t rk[176];
+    aes_key_expand(key, rk);
+    aes128_ecb_rk(rk, in, out);
 }
 
 /* =========================================================================
@@ -304,10 +309,10 @@ void dltdoa_fira_build_config_digest(uint32_t session_id, uint8_t channel,
  * RFC 3610 / IEEE 802.15.4 AES-128-CCM* (M = 8 bytes MIC, L = 2, Nonce = 13B)
  * ========================================================================= */
 
-static void ccm_cbc_mac(const uint8_t key[16], const uint8_t nonce[13],
-                        const uint8_t *aad, size_t aad_len,
-                        const uint8_t *pt, size_t pt_len,
-                        uint8_t tag8[8])
+static void ccm_cbc_mac_rk(const uint8_t rk[176], const uint8_t nonce[13],
+                           const uint8_t *aad, size_t aad_len,
+                           const uint8_t *pt, size_t pt_len,
+                           uint8_t tag8[8])
 {
     uint8_t b[16];
     uint8_t x[16] = {0};
@@ -317,7 +322,7 @@ static void ccm_cbc_mac(const uint8_t key[16], const uint8_t nonce[13],
     memcpy(&b[1], nonce, 13);
     b[14] = (uint8_t)((pt_len >> 8) & 0xFFU);
     b[15] = (uint8_t)(pt_len & 0xFFU);
-    dltdoa_aes128_ecb(key, b, x);
+    aes128_ecb_rk(rk, b, x);
 
     /* AAD blocks (2-byte BE length prefix for aad_len < 0xFF00) */
     if (aad_len > 0U)
@@ -332,7 +337,7 @@ static void ccm_cbc_mac(const uint8_t key[16], const uint8_t nonce[13],
         pos = first_copy;
 
         for (size_t i = 0; i < 16U; i++) blk[i] ^= x[i];
-        dltdoa_aes128_ecb(key, blk, x);
+        aes128_ecb_rk(rk, blk, x);
 
         while (pos < aad_len)
         {
@@ -341,7 +346,7 @@ static void ccm_cbc_mac(const uint8_t key[16], const uint8_t nonce[13],
             memcpy(blk, &aad[pos], chunk);
             pos += chunk;
             for (size_t i = 0; i < 16U; i++) blk[i] ^= x[i];
-            dltdoa_aes128_ecb(key, blk, x);
+            aes128_ecb_rk(rk, blk, x);
         }
     }
 
@@ -354,22 +359,22 @@ static void ccm_cbc_mac(const uint8_t key[16], const uint8_t nonce[13],
         memcpy(blk, &pt[pos], chunk);
         pos += chunk;
         for (size_t i = 0; i < 16U; i++) blk[i] ^= x[i];
-        dltdoa_aes128_ecb(key, blk, x);
+        aes128_ecb_rk(rk, blk, x);
     }
 
     memcpy(tag8, x, 8);
 }
 
-static void ccm_ctr_crypt(const uint8_t key[16], const uint8_t nonce[13],
-                          const uint8_t *in, uint8_t *out, size_t len,
-                          uint8_t s0_out[16])
+static void ccm_ctr_crypt_rk(const uint8_t rk[176], const uint8_t nonce[13],
+                             const uint8_t *in, uint8_t *out, size_t len,
+                             uint8_t s0_out[16])
 {
     uint8_t a[16];
     a[0] = 0x01U; /* L - 1 = 2 - 1 */
     memcpy(&a[1], nonce, 13);
     a[14] = 0x00U;
     a[15] = 0x00U;
-    dltdoa_aes128_ecb(key, a, s0_out);
+    aes128_ecb_rk(rk, a, s0_out);
 
     uint16_t ctr = 1U;
     size_t pos = 0;
@@ -378,7 +383,7 @@ static void ccm_ctr_crypt(const uint8_t key[16], const uint8_t nonce[13],
         uint8_t s[16];
         a[14] = (uint8_t)((ctr >> 8) & 0xFFU);
         a[15] = (uint8_t)(ctr & 0xFFU);
-        dltdoa_aes128_ecb(key, a, s);
+        aes128_ecb_rk(rk, a, s);
         size_t chunk = ((len - pos) < 16U) ? (len - pos) : 16U;
         for (size_t i = 0; i < chunk; i++)
         {
@@ -387,6 +392,28 @@ static void ccm_ctr_crypt(const uint8_t key[16], const uint8_t nonce[13],
         pos += chunk;
         ctr++;
     }
+}
+
+static bool ccm_star_decrypt_rk(const uint8_t rk[176], const uint8_t nonce[13],
+                                const uint8_t *aad, size_t aad_len,
+                                const uint8_t *ct_mic, size_t ct_mic_len,
+                                uint8_t *pt_out)
+{
+    if (ct_mic_len < 8U || aad_len >= 0xFF00U)
+    {
+        return false;
+    }
+    size_t pt_len = ct_mic_len - 8U;
+    uint8_t s0[16], tag_calc[8];
+    ccm_ctr_crypt_rk(rk, nonce, ct_mic, pt_out, pt_len, s0);
+    ccm_cbc_mac_rk(rk, nonce, aad, aad_len, pt_out, pt_len, tag_calc);
+
+    uint8_t diff = 0;
+    for (size_t i = 0; i < 8U; i++)
+    {
+        diff |= (uint8_t)((tag_calc[i] ^ s0[i]) ^ ct_mic[pt_len + i]);
+    }
+    return (diff == 0U);
 }
 
 bool dltdoa_aes128_ccm_star_encrypt(const uint8_t key[16], const uint8_t nonce[13],
@@ -398,9 +425,10 @@ bool dltdoa_aes128_ccm_star_encrypt(const uint8_t key[16], const uint8_t nonce[1
     {
         return false;
     }
-    uint8_t tag[8], s0[16];
-    ccm_cbc_mac(key, nonce, aad, aad_len, pt, pt_len, tag);
-    ccm_ctr_crypt(key, nonce, pt, ct_mic_out, pt_len, s0);
+    uint8_t rk[176], tag[8], s0[16];
+    aes_key_expand(key, rk);
+    ccm_cbc_mac_rk(rk, nonce, aad, aad_len, pt, pt_len, tag);
+    ccm_ctr_crypt_rk(rk, nonce, pt, ct_mic_out, pt_len, s0);
     for (size_t i = 0; i < 8U; i++)
     {
         ct_mic_out[pt_len + i] = tag[i] ^ s0[i];
@@ -413,21 +441,9 @@ bool dltdoa_aes128_ccm_star_decrypt(const uint8_t key[16], const uint8_t nonce[1
                                     const uint8_t *ct_mic, size_t ct_mic_len,
                                     uint8_t *pt_out)
 {
-    if (ct_mic_len < 8U || aad_len >= 0xFF00U)
-    {
-        return false;
-    }
-    size_t pt_len = ct_mic_len - 8U;
-    uint8_t s0[16], tag_calc[8];
-    ccm_ctr_crypt(key, nonce, ct_mic, pt_out, pt_len, s0);
-    ccm_cbc_mac(key, nonce, aad, aad_len, pt_out, pt_len, tag_calc);
-
-    uint8_t diff = 0;
-    for (size_t i = 0; i < 8U; i++)
-    {
-        diff |= (uint8_t)((tag_calc[i] ^ s0[i]) ^ ct_mic[pt_len + i]);
-    }
-    return (diff == 0U);
+    uint8_t rk[176];
+    aes_key_expand(key, rk);
+    return ccm_star_decrypt_rk(rk, nonce, aad, aad_len, ct_mic, ct_mic_len, pt_out);
 }
 
 /* =========================================================================
@@ -441,6 +457,7 @@ typedef struct
     uint8_t  config_digest[16];
     uint8_t  data_prt_key[16];
     uint8_t  payload_key[2][16]; /* [0]: digest[4..15]||0 (96 LSB), [1]: digest[0..11]||0 */
+    uint8_t  payload_rk[2][176]; /* Pre-expanded AES-128 round keys (avoids per-block key expansion) */
     uint8_t  auth_key[16];
     uint32_t phy_sts_index_init;
 
@@ -450,6 +467,7 @@ typedef struct
     uint8_t  lock_addr_le;       /* 0=BE (00..hi lo), 1=LE (00..lo hi) */
     uint8_t  lock_idx_le;        /* 0=BE, 1=LE */
     uint8_t  lock_aad_extra;     /* 0=after HT1, 2=after PIE hdr */
+    uint8_t  last_slot_hint;     /* Last matched slot index for O(1) sequential decrypt */
 } dltdoa_crypto_ctx_t;
 
 static dltdoa_crypto_ctx_t s_crypto;
@@ -487,6 +505,10 @@ void dltdoa_crypto_init(uint32_t session_id)
     uint8_t ctx1[16] = {0};
     memcpy(&ctx1[0], &s_crypto.config_digest[0], 12);
     dltdoa_fira_kdf(s_crypto.data_prt_key, k_lbl_derpay, ctx1, s_crypto.payload_key[1]);
+
+    aes_key_expand(s_crypto.payload_key[0], s_crypto.payload_rk[0]);
+    aes_key_expand(s_crypto.payload_key[1], s_crypto.payload_rk[1]);
+    s_crypto.last_slot_hint = 0xFFU;
 
     /* Authentication key ("DataAuthK" -> 8-byte FiRa label is "DataAutK" or "DataAuth") */
     lbl_auth[7] = 'K'; /* "DataAutK" per FiRa Fig 5.4 / "DataAuthK" truncated? FiRa uses 8B "DataAuth" or "DerAuthI" */
@@ -625,20 +647,45 @@ static bool try_decrypt_with_params(const uint8_t *psdu, size_t psdu_len,
         return false;
     }
 
-    /* Candidate cryptoStsIndex values: Round 0 (0..9), Round 1 (10..14), Round 2 (20..24), then phyStsIndex */
-    uint32_t cands[DLTDOA_SLOTS_PER_RR + 12U];
+    /* Candidate cryptoStsIndex values prioritized for O(1) sequential hits across 3 Zones:
+     * 1) Next predicted slot (last_slot+1, last_slot+2, round Poll boundaries 0/10/20)
+     * 2) Active 3-Zone slots: R0(0..4), R1(10..14), R2(20..24)
+     * 3) Unused R0 slots (5..9) + phyStsIndex fallback */
+    uint32_t cands[DLTDOA_SLOTS_PER_RR + 16U];
     uint8_t n_cands = 0;
-    for (uint8_t s = 0; s < DLTDOA_SLOTS_PER_RR; s++)
+
+    static const uint8_t k_active_slots[15] = {
+        0U, 1U, 2U, 3U, 4U,
+        10U, 11U, 12U, 13U, 14U,
+        20U, 21U, 22U, 23U, 24U
+    };
+
+    if (s_crypto.locked && s_crypto.last_slot_hint != 0xFFU)
+    {
+        uint8_t h = s_crypto.last_slot_hint;
+        uint8_t next_s = ((h % 10U) < 4U) ? (uint8_t)(h + 1U)
+                                          : (uint8_t)(((h / 10U + 1U) % DLTDOA_NUM_ROUNDS) * 10U);
+        cands[n_cands++] = next_s;
+        if ((h % 10U) < 3U)
+        {
+            cands[n_cands++] = (uint8_t)(h + 2U); /* If 1 responder slot missed */
+        }
+        cands[n_cands++] = h;
+    }
+
+    for (uint8_t i = 0; i < 15U; i++)
+    {
+        uint32_t v = k_active_slots[i];
+        bool dup = false;
+        for (uint8_t j = 0; j < n_cands; j++)
+        {
+            if (cands[j] == v) { dup = true; break; }
+        }
+        if (!dup) cands[n_cands++] = v;
+    }
+    for (uint8_t s = 5U; s < DLTDOA_SLOTS_PER_RR; s++)
     {
         cands[n_cands++] = s;
-    }
-    for (uint8_t rr = 1U; rr < DLTDOA_NUM_ROUNDS; rr++)
-    {
-        uint32_t base_slot = (uint32_t)rr * DLTDOA_SLOTS_PER_RR;
-        for (uint8_t s = 0; s <= 4U; s++)
-        {
-            cands[n_cands++] = base_slot + s;
-        }
     }
     cands[n_cands++] = phy_sts_idx;
     if ((phy_sts_idx & 0x7FFFFFFFUL) != phy_sts_idx)
@@ -647,16 +694,17 @@ static bool try_decrypt_with_params(const uint8_t *psdu, size_t psdu_len,
     }
 
     uint8_t nonce[13];
+    const uint8_t *rk = s_crypto.payload_rk[key_idx];
     for (uint8_t c = 0; c < n_cands; c++)
     {
         build_ccm_nonce(src_mac, cands[c], sec_level, addr_le, idx_le, nonce);
-        if (dltdoa_aes128_ccm_star_decrypt(s_crypto.payload_key[key_idx],
-                                           nonce, psdu, aad_len,
-                                           &psdu[aad_len], ct_mic_len,
-                                           pt_out))
+        if (ccm_star_decrypt_rk(rk, nonce, psdu, aad_len,
+                                &psdu[aad_len], ct_mic_len,
+                                pt_out))
         {
             *pt_len_out = ct_mic_len - 8U;
-            *slot_out = (c < DLTDOA_SLOTS_PER_RR) ? c : 0xFFU;
+            *slot_out = (cands[c] <= 24U) ? (uint8_t)cands[c] : 0xFFU;
+            s_crypto.last_slot_hint = *slot_out;
             return true;
         }
     }
@@ -1557,7 +1605,6 @@ typedef struct
     dltdoa_meas_t meas[DLTDOA_MAX_ANCHORS];
 } dltdoa_round_buf_t;
 
-static uint8_t               s_rx_buf[DLTDOA_RX_BUF_SIZE];
 static dltdoa_anchor_cache_t s_anchor_cache[DLTDOA_MAX_ANCHORS];
 static dltdoa_round_buf_t    s_round;
 static dltdoa_fix_t          s_last_fix;
@@ -1836,8 +1883,8 @@ static void ble_broadcast_anchor_next(void)
     beacon_frame_send.minor.low_byte  = (uint8_t)(a->mac & 0xFFU);
     beacon_frame_send.measured_rssi   = -60;
 
-    /* 6-event burst @ 22ms (132ms total) finishes cleanly BEFORE DW3000 wakes at ~226ms */
-    advertising_send_burst(&beacon_frame_send, 6U, 22U);
+    /* 6-event burst @ 20ms (~145ms total) finishes cleanly BEFORE DW3000 wakes at ~226ms */
+    advertising_send_burst(&beacon_frame_send, 6U, 20U);
 }
 
 static void ble_broadcast_fix(const dltdoa_fix_t *fix)
@@ -1850,9 +1897,9 @@ static void ble_broadcast_fix(const dltdoa_fix_t *fix)
     }
     s_last_ble_tx_tick = now;
 
-    /* Fast startup anchor discovery (every 4th tx for first 16), then every 12th tx (~3s) */
+    /* Startup anchor discovery (every 8th tx for first 24), then every 24th tx (~6s) */
     s_ble_tx_cnt++;
-    uint8_t anc_mod = (s_ble_tx_cnt <= 16U) ? 4U : 12U;
+    uint8_t anc_mod = (s_ble_tx_cnt <= 24U) ? 8U : 24U;
     if ((s_ble_tx_cnt % anc_mod) == 0U)
     {
         ble_broadcast_anchor_next();
@@ -1890,8 +1937,8 @@ static void ble_broadcast_fix(const dltdoa_fix_t *fix)
     beacon_frame_send.minor.low_byte  = (uint8_t)(fix->block_idx & 0xFFU);
     beacon_frame_send.measured_rssi  = -60;
 
-    /* 6-event burst @ 22ms (132ms total) finishes cleanly inside sleep window before DW3000 wake */
-    advertising_send_burst(&beacon_frame_send, 6U, 22U);
+    /* 6-event burst @ 20ms (~145ms total) finishes cleanly inside sleep window before DW3000 wake */
+    advertising_send_burst(&beacon_frame_send, 6U, 20U);
 #else
     (void)fix;
 #endif
@@ -1998,13 +2045,18 @@ static void round_evaluate_candidate(void)
     if (dltdoa_solve_tdoa_2d(s_round.meas, s_round.count, s_cfo_scale, DLTDOA_TAG_Z_M,
                              init_x, init_y, &x_m, &y_m, &rms_m))
     {
-        /* Reject 3-anchor mirror-root jumps (> 2.2 m away from established Kalman estimate) */
+        /* Reject 3-anchor mirror-root jumps (> 2.2 m away from established Kalman estimate),
+         * unless > 1.5 s has elapsed without a fix so walking on 3 anchors can never stall */
         if (s_kalman.initialized && s_round.count < 4U)
         {
-            double jump = hypot(x_m - s_kalman.ax.pos, y_m - s_kalman.ay.pos);
-            if (jump > 2.2)
+            TickType_t since_fix = xTaskGetTickCount() - s_last_fix_tick;
+            if (since_fix < pdMS_TO_TICKS(1500U))
             {
-                return;
+                double jump = hypot(x_m - s_kalman.ax.pos, y_m - s_kalman.ay.pos);
+                if (jump > 2.2)
+                {
+                    return;
+                }
             }
         }
 
@@ -2088,10 +2140,28 @@ static inline void dltdoa_feed_all_wdt(void)
     wdt_timer_feed();
 }
 
+/* Capture-then-decrypt raw RX buffer: keeps DW3000 re-arm < 150 us across 2 ms slots
+ * so Round 0 (0..10ms), Round 1 (20..30ms), and Round 2 (40..50ms) NEVER drop packets. */
+#define DLTDOA_CAP_MAX_FRAMES  20U
+#define DLTDOA_CAP_MAX_BYTES   96U
+
+typedef struct
+{
+    uint64_t   rx_ts;
+    TickType_t rx_tick;
+    uint16_t   len;
+    uint8_t    psdu[DLTDOA_CAP_MAX_BYTES];
+} dltdoa_raw_frame_t;
+
+static dltdoa_raw_frame_t s_cap_frames[DLTDOA_CAP_MAX_FRAMES];
+static uint8_t            s_cap_count = 0;
+
 static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
 {
-    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(window_ms);
-    bool got_any_dtm = false;
+    TickType_t deadline      = xTaskGetTickCount() + pdMS_TO_TICKS(window_ms);
+    TickType_t first_rx_tick = 0;
+    TickType_t last_rx_tick  = 0;
+    s_cap_count = 0;
 
     dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
     dwt_rxenable(DWT_START_RX_IMMEDIATE);
@@ -2114,57 +2184,39 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
             dwt_readrxtimestamp_ipatov(ts_raw);
             uint64_t rx_ts = rd_u40_le(ts_raw);
 
-            if (flen > 2U && flen <= DLTDOA_RX_BUF_SIZE)
+            uint16_t payload_len = (flen > 2U) ? (uint16_t)(flen - 2U) : 0U;
+            if (payload_len > 0U && payload_len <= DLTDOA_CAP_MAX_BYTES &&
+                s_cap_count < DLTDOA_CAP_MAX_FRAMES)
             {
-                dwt_readrxdata(s_rx_buf, flen - 2U, 0);
+                dltdoa_raw_frame_t *f = &s_cap_frames[s_cap_count];
+                dwt_readrxdata(f->psdu, payload_len, 0);
+                f->rx_ts   = rx_ts;
+                f->rx_tick = rx_tick;
+                f->len     = payload_len;
+                s_cap_count++;
                 s_rx_good_total++;
 
-                /* Immediately re-arm RX for next 2 ms slot before decrypting */
-                dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
-                dwt_rxenable(DWT_START_RX_IMMEDIATE);
-
-                dltdoa_dtm_t dtm;
-                if (dltdoa_parse_and_decrypt_psdu(s_rx_buf, flen - 2U, rx_ts, &dtm))
+                if (s_cap_count == 1U)
                 {
-                    got_any_dtm = true;
-                    if (s_round.active && s_round.has_poll &&
-                        (s_round.block_idx != dtm.block_idx || s_round.round_idx != dtm.round_idx))
+                    first_rx_tick = rx_tick;
+                    /* Ensure window stays open long enough to hear all 3 Rounds (0..50 ms + margin) */
+                    TickType_t block_end = first_rx_tick + pdMS_TO_TICKS(58U);
+                    if ((int32_t)(block_end - deadline) > 0)
                     {
-                        /* Flush completed previous Round inside the same 3-Zone block */
-                        round_evaluate_candidate();
-                    }
-                    if (dtm.msg_type == DLTDOA_MSG_POLL)
-                    {
-                        /* Anchor block timer cleanly to Round 0 (t=0 ms) even if Tag only heard Round 1/2 */
-                        uint32_t rr_off_ms = (uint32_t)dtm.round_idx * 20U;
-                        s_last_poll_tick = rx_tick - pdMS_TO_TICKS(rr_off_ms);
-                        /* Guarantee unbroken RX through remaining Rounds of this 3-Zone block */
-                        uint32_t rem_rounds = (dtm.round_idx < DLTDOA_NUM_ROUNDS)
-                                                  ? (DLTDOA_NUM_ROUNDS - dtm.round_idx - 1U)
-                                                  : 0U;
-                        TickType_t tail_end = rx_tick + pdMS_TO_TICKS(DLTDOA_ROUND_TAIL_MS + rem_rounds * 20U);
-                        if ((int32_t)(tail_end - deadline) > 0)
-                        {
-                            deadline = tail_end;
-                        }
-                    }
-                    round_add_dtm(&dtm);
-                    if (dtm.msg_type == DLTDOA_MSG_FINAL)
-                    {
-                        round_evaluate_candidate();
-                        round_reset();
-                        if (stop_on_final && dtm.round_idx >= (DLTDOA_NUM_ROUNDS - 1U))
-                        {
-                            break;
-                        }
+                        deadline = block_end;
                     }
                 }
+                last_rx_tick = rx_tick;
             }
-            else
+
+            /* Immediately re-arm RX (< 150 us turnaround) for next 2 ms slot — zero AES in RX loop */
+            dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
+            dwt_rxenable(DWT_START_RX_IMMEDIATE);
+
+            if (stop_on_final && s_cap_count >= 15U)
             {
-                dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
-                dwt_rxenable(DWT_START_RX_IMMEDIATE);
-                dltdoa_feed_all_wdt();
+                /* Captured full 3 Rounds x 5 frames (Poll + 3 Resp + Final) */
+                break;
             }
         }
         else if (status & DLTDOA_RX_FATAL_ERR_MASK)
@@ -2176,11 +2228,66 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
         else
         {
             dltdoa_feed_all_wdt();
+            if (stop_on_final && s_cap_count >= 3U)
+            {
+                TickType_t now = xTaskGetTickCount();
+                /* Early exit right after Round 2 Final (~48..52 ms) once 6 ms quiet follows */
+                if ((now - first_rx_tick) >= pdMS_TO_TICKS(52U) &&
+                    (now - last_rx_tick) >= pdMS_TO_TICKS(6U))
+                {
+                    break;
+                }
+            }
             taskYIELD();
         }
     }
 
     dwt_forcetrxoff();
+
+    /* Offline fast AES-CCM* decrypt & per-Round TDoA candidate evaluation (DW3000 already off) */
+    bool got_any_dtm   = false;
+    bool got_poll_tick = false;
+    TickType_t fallback_poll_tick = 0;
+
+    for (uint8_t i = 0; i < s_cap_count; i++)
+    {
+        const dltdoa_raw_frame_t *f = &s_cap_frames[i];
+        dltdoa_dtm_t dtm;
+        if (dltdoa_parse_and_decrypt_psdu(f->psdu, f->len, f->rx_ts, &dtm))
+        {
+            got_any_dtm = true;
+            if (s_round.active && s_round.has_poll &&
+                (s_round.block_idx != dtm.block_idx || s_round.round_idx != dtm.round_idx))
+            {
+                round_evaluate_candidate();
+            }
+            if (dtm.msg_type == DLTDOA_MSG_POLL)
+            {
+                uint32_t rr_off_ms = (uint32_t)dtm.round_idx * 20U;
+                s_last_poll_tick = f->rx_tick - pdMS_TO_TICKS(rr_off_ms);
+                got_poll_tick = true;
+            }
+            else if (!got_poll_tick)
+            {
+                uint32_t slot_in_rr = (dtm.slot_hint != 0xFFU) ? (uint32_t)(dtm.slot_hint % 10U) : 2U;
+                uint32_t off_ms = (uint32_t)dtm.round_idx * 20U + slot_in_rr * 2U;
+                fallback_poll_tick = f->rx_tick - pdMS_TO_TICKS(off_ms);
+            }
+            round_add_dtm(&dtm);
+            if (dtm.msg_type == DLTDOA_MSG_FINAL)
+            {
+                round_evaluate_candidate();
+                round_reset();
+            }
+        }
+        dltdoa_feed_all_wdt();
+    }
+
+    if (got_any_dtm && !got_poll_tick)
+    {
+        s_last_poll_tick = fallback_poll_tick;
+    }
+
     return got_any_dtm;
 }
 

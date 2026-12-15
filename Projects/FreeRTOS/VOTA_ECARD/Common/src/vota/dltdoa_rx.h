@@ -57,7 +57,7 @@ extern "C" {
 #endif
 
 #ifndef DLTDOA_BLE_TX_INTERVAL_MS
-#define DLTDOA_BLE_TX_INTERVAL_MS  180U
+#define DLTDOA_BLE_TX_INTERVAL_MS  100U
 #endif
 
 #ifndef DLTDOA_VERBOSE_DUMP
