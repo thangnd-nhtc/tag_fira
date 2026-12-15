@@ -1883,8 +1883,8 @@ static void ble_broadcast_anchor_next(void)
     beacon_frame_send.minor.low_byte  = (uint8_t)(a->mac & 0xFFU);
     beacon_frame_send.measured_rssi   = -60;
 
-    /* 6-event burst @ 20ms (~145ms total) finishes cleanly BEFORE DW3000 wakes at ~226ms */
-    advertising_send_burst(&beacon_frame_send, 6U, 20U);
+    /* 6-event burst @ 22ms (~132ms total) finishes cleanly BEFORE DW3000 wakes at ~226ms */
+    advertising_send_burst(&beacon_frame_send, 6U, 22U);
 }
 
 static void ble_broadcast_fix(const dltdoa_fix_t *fix)
@@ -1937,8 +1937,8 @@ static void ble_broadcast_fix(const dltdoa_fix_t *fix)
     beacon_frame_send.minor.low_byte  = (uint8_t)(fix->block_idx & 0xFFU);
     beacon_frame_send.measured_rssi  = -60;
 
-    /* 6-event burst @ 20ms (~145ms total) finishes cleanly inside sleep window before DW3000 wake */
-    advertising_send_burst(&beacon_frame_send, 6U, 20U);
+    /* 6-event burst @ 22ms (~132ms total) finishes cleanly inside sleep window before DW3000 wake */
+    advertising_send_burst(&beacon_frame_send, 6U, 22U);
 #else
     (void)fix;
 #endif
@@ -1965,12 +1965,12 @@ static void block_best_reset(void)
 
 static void round_evaluate_candidate(void)
 {
-    if (!s_round.active || !s_round.has_poll || s_round.count < 3U)
+    if (!s_round.active || !s_round.has_poll)
     {
         return;
     }
 
-    /* Update CFO scale from Poll + Final DS-TWR pair */
+    /* Update CFO scale from ANY Poll + Final DS-TWR pair (even if < 3 anchors in this round) */
     if (s_round.has_final)
     {
         int64_t d_rx = diff_ts40(s_round.final_rx_ticks, s_round.poll_rx_ticks);
@@ -1993,8 +1993,8 @@ static void round_evaluate_candidate(void)
         }
     }
 
-    /* Wait until CFO is calibrated from at least 1 Poll+Final pair before solving */
-    if (!s_has_cfo)
+    /* Need >= 3 anchors and CFO calibrated from at least 1 Poll+Final pair before solving */
+    if (s_round.count < 3U || !s_has_cfo)
     {
         return;
     }
@@ -2141,27 +2141,28 @@ static inline void dltdoa_feed_all_wdt(void)
 }
 
 /* Capture-then-decrypt raw RX buffer: keeps DW3000 re-arm < 150 us across 2 ms slots
- * so Round 0 (0..10ms), Round 1 (20..30ms), and Round 2 (40..50ms) NEVER drop packets. */
-#define DLTDOA_CAP_MAX_FRAMES  20U
-#define DLTDOA_CAP_MAX_BYTES   96U
+ * so Round 0 (0..10ms), Round 1 (20..30ms), and Round 2 (40..50ms) NEVER drop packets.
+ * Place psdu[144] first so every entry is 8-byte aligned for nRF52833 SPIM3 EasyDMA. */
+#define DLTDOA_CAP_MAX_FRAMES  16U
 
 typedef struct
 {
+    uint8_t    psdu[DLTDOA_RX_BUF_SIZE];
     uint64_t   rx_ts;
     TickType_t rx_tick;
     uint16_t   len;
-    uint8_t    psdu[DLTDOA_CAP_MAX_BYTES];
+    uint16_t   pad;
 } dltdoa_raw_frame_t;
 
 static dltdoa_raw_frame_t s_cap_frames[DLTDOA_CAP_MAX_FRAMES];
 static uint8_t            s_cap_count = 0;
+static bool               s_got_block_poll = false;
 
-static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
+static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire)
 {
-    TickType_t deadline      = xTaskGetTickCount() + pdMS_TO_TICKS(window_ms);
-    TickType_t first_rx_tick = 0;
-    TickType_t last_rx_tick  = 0;
-    s_cap_count = 0;
+    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(window_ms);
+    s_cap_count      = 0;
+    s_got_block_poll = false;
 
     dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
     dwt_rxenable(DWT_START_RX_IMMEDIATE);
@@ -2185,7 +2186,7 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
             uint64_t rx_ts = rd_u40_le(ts_raw);
 
             uint16_t payload_len = (flen > 2U) ? (uint16_t)(flen - 2U) : 0U;
-            if (payload_len > 0U && payload_len <= DLTDOA_CAP_MAX_BYTES &&
+            if (payload_len > 0U && payload_len <= DLTDOA_RX_BUF_SIZE &&
                 s_cap_count < DLTDOA_CAP_MAX_FRAMES)
             {
                 dltdoa_raw_frame_t *f = &s_cap_frames[s_cap_count];
@@ -2196,24 +2197,22 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
                 s_cap_count++;
                 s_rx_good_total++;
 
-                if (s_cap_count == 1U)
+                if (is_acquire && s_cap_count == 1U)
                 {
-                    first_rx_tick = rx_tick;
-                    /* Ensure window stays open long enough to hear all 3 Rounds (0..50 ms + margin) */
-                    TickType_t block_end = first_rx_tick + pdMS_TO_TICKS(58U);
+                    /* Ensure ACQUIRE slice stays open long enough to hear all 3 Rounds (0..50 ms) */
+                    TickType_t block_end = rx_tick + pdMS_TO_TICKS(58U);
                     if ((int32_t)(block_end - deadline) > 0)
                     {
                         deadline = block_end;
                     }
                 }
-                last_rx_tick = rx_tick;
             }
 
             /* Immediately re-arm RX (< 150 us turnaround) for next 2 ms slot — zero AES in RX loop */
             dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
             dwt_rxenable(DWT_START_RX_IMMEDIATE);
 
-            if (stop_on_final && s_cap_count >= 15U)
+            if (s_cap_count >= 15U)
             {
                 /* Captured full 3 Rounds x 5 frames (Poll + 3 Resp + Final) */
                 break;
@@ -2228,16 +2227,6 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
         else
         {
             dltdoa_feed_all_wdt();
-            if (stop_on_final && s_cap_count >= 3U)
-            {
-                TickType_t now = xTaskGetTickCount();
-                /* Early exit right after Round 2 Final (~48..52 ms) once 6 ms quiet follows */
-                if ((now - first_rx_tick) >= pdMS_TO_TICKS(52U) &&
-                    (now - last_rx_tick) >= pdMS_TO_TICKS(6U))
-                {
-                    break;
-                }
-            }
             taskYIELD();
         }
     }
@@ -2247,6 +2236,7 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
     /* Offline fast AES-CCM* decrypt & per-Round TDoA candidate evaluation (DW3000 already off) */
     bool got_any_dtm   = false;
     bool got_poll_tick = false;
+    uint8_t dec_cnt    = 0;
     TickType_t fallback_poll_tick = 0;
 
     for (uint8_t i = 0; i < s_cap_count; i++)
@@ -2256,6 +2246,7 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
         if (dltdoa_parse_and_decrypt_psdu(f->psdu, f->len, f->rx_ts, &dtm))
         {
             got_any_dtm = true;
+            dec_cnt++;
             if (s_round.active && s_round.has_poll &&
                 (s_round.block_idx != dtm.block_idx || s_round.round_idx != dtm.round_idx))
             {
@@ -2265,7 +2256,8 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
             {
                 uint32_t rr_off_ms = (uint32_t)dtm.round_idx * 20U;
                 s_last_poll_tick = f->rx_tick - pdMS_TO_TICKS(rr_off_ms);
-                got_poll_tick = true;
+                got_poll_tick    = true;
+                s_got_block_poll = true;
             }
             else if (!got_poll_tick)
             {
@@ -2286,6 +2278,19 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool stop_on_final)
     if (got_any_dtm && !got_poll_tick)
     {
         s_last_poll_tick = fallback_poll_tick;
+    }
+
+    if (s_cap_count > 0U && !s_block_best.valid && !s_round.has_poll)
+    {
+        static TickType_t s_diag_tick = 0;
+        TickType_t now = xTaskGetTickCount();
+        if ((now - s_diag_tick) >= pdMS_TO_TICKS(1500U))
+        {
+            s_diag_tick = now;
+            DLTDOA_LOG("[DLTDOA] DIAG cap=%u dec=%u poll=%u cfo=%u best=%u\r\n",
+                       (unsigned)s_cap_count, (unsigned)dec_cnt, (unsigned)s_got_block_poll,
+                       (unsigned)s_has_cfo, (unsigned)s_block_best.valid);
+        }
     }
 
     return got_any_dtm;
@@ -2358,7 +2363,7 @@ void dltdoa_rx_step(void)
         if (poll_rx_window_ms(DLTDOA_ACQUIRE_SLICE_MS, true))
         {
             s_acq_empty = 0;
-            if (s_block_best.valid || s_round.has_poll)
+            if (s_block_best.valid || s_round.has_poll || s_got_block_poll)
             {
                 round_finish_and_solve();
                 round_reset();
@@ -2397,6 +2402,10 @@ void dltdoa_rx_step(void)
     if ((int32_t)(target_wake - now) > (int32_t)pdMS_TO_TICKS(8U))
     {
         uint32_t sleep_ms = (uint32_t)((target_wake - now) * portTICK_PERIOD_MS);
+        if (sleep_ms > period_ms)
+        {
+            sleep_ms = period_ms - DLTDOA_WAKE_MARGIN_MS;
+        }
 #if DLTDOA_SLEEP_ENABLE
         dwt_entersleep(DWT_DW_IDLE);
         sleep_with_wdt(sleep_ms);
@@ -2408,9 +2417,9 @@ void dltdoa_rx_step(void)
 
     round_reset();
     block_best_reset();
-    bool got = poll_rx_window_ms(DLTDOA_ACTIVE_WINDOW_MS + DLTDOA_WAKE_MARGIN_MS, true);
+    bool got = poll_rx_window_ms(DLTDOA_ACTIVE_WINDOW_MS + DLTDOA_WAKE_MARGIN_MS, false);
 
-    if (got && (s_block_best.valid || s_round.has_poll))
+    if (got && (s_block_best.valid || s_round.has_poll || s_got_block_poll))
     {
         s_miss_count = 0;
         round_finish_and_solve();
