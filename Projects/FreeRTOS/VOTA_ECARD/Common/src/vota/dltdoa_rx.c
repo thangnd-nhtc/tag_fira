@@ -1383,10 +1383,39 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
     return true;
 }
 
+static double anc_outside_box(const dltdoa_meas_t *meas, uint8_t count, double px, double py)
+{
+    double min_x = 1e9, max_x = -1e9, min_y = 1e9, max_y = -1e9;
+    bool any = false;
+    for (uint8_t i = 0; i < count && i < DLTDOA_MAX_ANCHORS; i++)
+    {
+        if (!meas[i].valid || !meas[i].has_coord) continue;
+        if (meas[i].x_m < min_x) min_x = meas[i].x_m;
+        if (meas[i].x_m > max_x) max_x = meas[i].x_m;
+        if (meas[i].y_m < min_y) min_y = meas[i].y_m;
+        if (meas[i].y_m > max_y) max_y = meas[i].y_m;
+        any = true;
+    }
+    if (!any) return 0.0;
+    double ox = 0.0, oy = 0.0;
+    if (px < (min_x - 1.0)) ox += (min_x - 1.0) - px;
+    if (px > (max_x + 1.0)) ox += px - (max_x + 1.0);
+    if (py < (min_y - 1.0)) oy += (min_y - 1.0) - py;
+    if (py > (max_y + 1.0)) oy += py - (max_y + 1.0);
+    return hypot(ox, oy);
+}
+
+static bool anc_is_wall_clamped(double px, double py)
+{
+    return (px <= DLTDOA_ROOM_MIN_X + 0.05) || (px >= DLTDOA_ROOM_MAX_X - 0.05) ||
+           (py <= DLTDOA_ROOM_MIN_Y + 0.05) || (py >= DLTDOA_ROOM_MAX_Y - 0.05);
+}
+
 static bool solve_tdoa_2d_ex(const dltdoa_meas_t *meas, uint8_t count,
                              double cfo_scale, double tag_z_m,
                              double init_x, double init_y,
                              double prior_x, double prior_y,
+                             bool has_tracked_prior,
                              double *out_x, double *out_y, double *out_rms,
                              uint8_t *out_used_anchors)
 {
@@ -1489,11 +1518,15 @@ static bool solve_tdoa_2d_ex(const dltdoa_meas_t *meas, uint8_t count,
                                    &best_x, &best_y, &best_rms, &best_obj);
     uint8_t used = (uint8_t)(n_eq + 1U);
 
-    /* Leave-one-out NLOS/sync outlier rejection on 4+ anchor rounds */
-    if (n_eq >= 3U && (!ok || best_rms > 0.45))
+    /* Leave-one-out NLOS/sync outlier rejection on 4+ anchor rounds:
+     * Trigger on high RMS (> 0.45 m) OR when a wall-shadowed 4th anchor slams the fix onto
+     * the far room wall (> 4.0 m outside this Zone's own anchor polygon). */
+    double best_out_dist    = ok ? anc_outside_box(meas, count, best_x, best_y) : 99.0;
+    bool   best_wall_ext    = ok && anc_is_wall_clamped(best_x, best_y) && (best_out_dist > 4.0);
+    if (n_eq >= 3U && (!ok || best_rms > 0.45 || best_wall_ext))
     {
-        bool have_sub = false;
-        double sub_bx = 0.0, sub_by = 0.0, sub_brms = 1e30, sub_bobj = 1e30;
+        bool   have_sub = false;
+        double sub_bx = 0.0, sub_by = 0.0, sub_brms = 1e30, sub_brank = 1e30;
         for (uint8_t drop = 0; drop < n_eq; drop++)
         {
             uint8_t sub_idx[DLTDOA_MAX_ANCHORS];
@@ -1511,27 +1544,46 @@ static bool solve_tdoa_2d_ex(const dltdoa_meas_t *meas, uint8_t count,
                                      prior_x, prior_y, 0.08, init_x, init_y,
                                      &sx, &sy, &srms, &sobj))
             {
-                if (!have_sub || sobj < sub_bobj)
+                double c_out  = anc_outside_box(meas, count, sx, sy);
+                double c_wpen = (anc_is_wall_clamped(sx, sy) && c_out > 3.5) ? 2.5 : 0.0;
+                double rank   = sobj + 0.15 * c_out + c_wpen;
+                if (!have_sub || rank < sub_brank)
                 {
-                    have_sub = true;
-                    sub_bx   = sx;
-                    sub_by   = sy;
-                    sub_brms = srms;
-                    sub_bobj = sobj;
+                    have_sub  = true;
+                    sub_bx    = sx;
+                    sub_by    = sy;
+                    sub_brms  = srms;
+                    sub_brank = rank;
                 }
             }
         }
-        if (have_sub && sub_brms < 0.28 && (!ok || best_rms > 1.8 || (best_rms - sub_brms) >= 0.30))
+        if (have_sub && sub_brms < 0.30)
         {
-            best_x   = sub_bx;
-            best_y   = sub_by;
-            best_rms = sub_brms;
-            used     = n_eq; /* dropped 1 responder */
-            ok       = true;
+            double sub_out = anc_outside_box(meas, count, sub_bx, sub_by);
+            bool rescued_wall = best_wall_ext && ((sub_out + 2.0) < best_out_dist);
+            bool rescued_rms  = !ok || best_rms > 1.8 || ((best_rms - sub_brms) >= 0.30);
+            if (rescued_wall || rescued_rms)
+            {
+                best_x   = sub_bx;
+                best_y   = sub_by;
+                best_rms = sub_brms;
+                used     = n_eq; /* dropped 1 responder */
+                ok       = true;
+            }
         }
     }
 
     if (!ok || !isfinite(best_rms) || best_rms > 2.2)
+    {
+        return false;
+    }
+
+    /* Reject severe wall-slammed exterior ghost fixes (> 5.0 m outside this Zone's own anchors)
+     * when we already have an established tracked position > 3.5 m away. */
+    if (has_tracked_prior &&
+        anc_is_wall_clamped(best_x, best_y) &&
+        anc_outside_box(meas, count, best_x, best_y) > 5.0 &&
+        hypot(best_x - prior_x, best_y - prior_y) > 3.5)
     {
         return false;
     }
@@ -1724,7 +1776,7 @@ bool dltdoa_solve_tdoa_2d(const dltdoa_meas_t *meas, uint8_t count,
                           double *out_x, double *out_y, double *out_rms)
 {
     return solve_tdoa_2d_ex(meas, count, cfo_scale, tag_z_m,
-                            init_x, init_y, init_x, init_y,
+                            init_x, init_y, init_x, init_y, false,
                             out_x, out_y, out_rms, NULL);
 }
 
@@ -1747,7 +1799,10 @@ typedef struct
     dltdoa_kalman_axis_t ax;
     dltdoa_kalman_axis_t ay;
     bool                 initialized;
-    uint8_t              far_streak;
+    double               raw_hist_x[3];
+    double               raw_hist_y[3];
+    uint8_t              raw_hist_cnt;
+    uint8_t              walk_hold;
 } dltdoa_kalman_2d_t;
 
 static void kalman_axis_init(dltdoa_kalman_axis_t *a, double pos)
@@ -1833,8 +1888,11 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
     {
         kalman_axis_init(&kf->ax, meas_x);
         kalman_axis_init(&kf->ay, meas_y);
-        kf->initialized = true;
-        kf->far_streak  = 0U;
+        kf->initialized   = true;
+        kf->raw_hist_x[0] = meas_x;
+        kf->raw_hist_y[0] = meas_y;
+        kf->raw_hist_cnt  = 1U;
+        kf->walk_hold     = 0U;
         *out_x = meas_x;
         *out_y = meas_y;
         return;
@@ -1850,40 +1908,69 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
         dt = 1.0;
     }
 
-    /* Detect sustained walking displacement so Kalman NEVER locks itself out in nis_2d / ZUPT */
-    double prev_x   = kf->ax.pos;
-    double prev_y   = kf->ay.pos;
-    double pre_jump = hypot(meas_x - prev_x, meas_y - prev_y);
-    if (pre_jump > 1.05)
+    /* Push raw point into 3-sample trajectory ring buffer */
+    if (kf->raw_hist_cnt < 3U)
     {
-        if (kf->far_streak < 10U) kf->far_streak++;
+        kf->raw_hist_x[kf->raw_hist_cnt] = meas_x;
+        kf->raw_hist_y[kf->raw_hist_cnt] = meas_y;
+        kf->raw_hist_cnt++;
     }
     else
     {
-        kf->far_streak = 0U;
+        kf->raw_hist_x[0] = kf->raw_hist_x[1];
+        kf->raw_hist_y[0] = kf->raw_hist_y[1];
+        kf->raw_hist_x[1] = kf->raw_hist_x[2];
+        kf->raw_hist_y[1] = kf->raw_hist_y[2];
+        kf->raw_hist_x[2] = meas_x;
+        kf->raw_hist_y[2] = meas_y;
     }
-    bool eff_stat = is_stationary && (kf->far_streak < 2U) && (pre_jump < 1.35);
 
-    /* 1. IMU-adaptive process noise Q with direct position variance floor (prevents p00 collapse) */
-    double sigma_a     = eff_stat ? 0.02 : 0.85;
-    double sigma_pos   = eff_stat ? 0.03 : 0.55;
-    double min_p00     = eff_stat ? 0.020 : 0.065;
-    double vel_damping = eff_stat ? 0.12 : 0.68;
-    double max_speed   = eff_stat ? 0.25 : 2.40;
-    double max_slew    = eff_stat ? 0.45 : 2.80;
+    /* Trajectory-coherent walking detector (matched 1:1 with iOS & Android):
+     * Distinguishes real forward walking or settled relocation from erratic multipath bounces. */
+    double prev_x = kf->ax.pos;
+    double prev_y = kf->ay.pos;
+    if (kf->raw_hist_cnt == 3U)
+    {
+        double step01   = hypot(kf->raw_hist_x[1] - kf->raw_hist_x[0], kf->raw_hist_y[1] - kf->raw_hist_y[0]);
+        double step12   = hypot(kf->raw_hist_x[2] - kf->raw_hist_x[1], kf->raw_hist_y[2] - kf->raw_hist_y[1]);
+        double net_span = hypot(kf->raw_hist_x[2] - kf->raw_hist_x[0], kf->raw_hist_y[2] - kf->raw_hist_y[0]);
+        double d1       = hypot(kf->raw_hist_x[1] - prev_x, kf->raw_hist_y[1] - prev_y);
+        double d2       = hypot(kf->raw_hist_x[2] - prev_x, kf->raw_hist_y[2] - prev_y);
+        bool prog_walk  = (step01 <= 1.55) && (step12 <= 1.55) &&
+                          (net_span >= 0.52) && (net_span >= 0.65 * (step01 + step12)) && (d2 >= 0.45);
+        bool settled    = (step01 <= 0.90) && (step12 <= 0.90) && (d1 >= 0.85) && (d2 >= 0.85);
+        if (prog_walk || settled)
+        {
+            kf->walk_hold = 3U;
+        }
+        else if (kf->walk_hold > 0U)
+        {
+            kf->walk_hold--;
+        }
+    }
+    bool is_coherent_walk = (kf->walk_hold > 0U);
+    bool eff_stat         = is_stationary && !is_coherent_walk;
+
+    /* 1. Calm, jitter-free process noise Q; opens smoothly only on coherent walking */
+    double sigma_a     = eff_stat ? 0.008 : 0.38;
+    double sigma_pos   = eff_stat ? 0.01  : 0.16;
+    double min_p00     = eff_stat ? 0.012 : 0.025;
+    double vel_damping = eff_stat ? 0.08  : 0.55;
+    double max_speed   = eff_stat ? 0.20  : 1.50;
+    double max_slew    = eff_stat ? 0.35  : 1.65;
 
     kalman_axis_predict(&kf->ax, dt, sigma_a, sigma_pos, vel_damping, min_p00);
     kalman_axis_predict(&kf->ay, dt, sigma_a, sigma_pos, vel_damping, min_p00);
 
-    if (kf->far_streak >= 2U)
+    if (is_coherent_walk)
     {
-        if (kf->ax.p00 < 0.30) kf->ax.p00 = 0.30;
-        if (kf->ay.p00 < 0.30) kf->ay.p00 = 0.30;
-        max_slew = 4.20;
+        if (kf->ax.p00 < 0.16) kf->ax.p00 = 0.16;
+        if (kf->ay.p00 < 0.16) kf->ay.p00 = 0.16;
+        max_slew = 2.45;
     }
 
-    /* 2. Anchor-count + excess-RMS adaptive measurement noise R + 1-frame spike gate */
-    double sigma_base = (anchor_count >= 4U) ? 0.28 : 0.46;
+    /* 2. Strong jitter & spike suppression on 1-2 frame jumps; unpenalized catch-up on coherent walk */
+    double sigma_base = (anchor_count >= 4U) ? 0.38 : 0.68;
     double excess_rms = (anchor_count >= 4U)
                             ? ((rms_m > 0.25) ? (rms_m - 0.25) : 0.0)
                             : ((rms_m > 0.08) ? (rms_m - 0.08) : 0.0);
@@ -1892,11 +1979,11 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
     {
         sigma_meas = sigma_base;
     }
-    else if (sigma_meas > 1.6)
+    else if (sigma_meas > 1.8)
     {
-        sigma_meas = 1.6;
+        sigma_meas = 1.8;
     }
-    double r_base = sigma_meas * sigma_meas * (eff_stat ? 3.5 : 1.0);
+    double r_base = sigma_meas * sigma_meas * (eff_stat ? 5.0 : 1.0);
 
     double dx        = meas_x - kf->ax.pos;
     double dy        = meas_y - kf->ay.pos;
@@ -1907,17 +1994,17 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
                      + (dy * dy) / ((sy > 1e-6) ? sy : 1e-6);
 
     double r_eff;
-    if (kf->far_streak >= 2U)
+    if (is_coherent_walk)
     {
         r_eff = r_base;
     }
-    else if (eff_stat && jump_dist > 1.05)
+    else if (eff_stat && jump_dist > 0.95)
     {
-        r_eff = r_base * 6.0;
+        r_eff = r_base * 25.0;
     }
-    else if (nis_2d > 12.0)
+    else if (nis_2d > 9.0)
     {
-        r_eff = r_base * 3.0;
+        r_eff = r_base * 8.5;
     }
     else
     {
@@ -1927,12 +2014,12 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
     kalman_axis_update(&kf->ax, meas_x, r_eff, max_speed);
     kalman_axis_update(&kf->ay, meas_y, r_eff, max_speed);
 
-    /* Slew-rate limit + stationary deadband (deadband ONLY when truly stationary and close) */
+    /* Slew-rate limit + stationary deadband */
     double step_x    = kf->ax.pos - prev_x;
     double step_y    = kf->ay.pos - prev_y;
     double step_dist = hypot(step_x, step_y);
     double max_step  = max_slew * dt;
-    if (eff_stat && jump_dist < 0.55 && step_dist < 0.035)
+    if (eff_stat && step_dist < 0.04)
     {
         kf->ax.pos = prev_x;
         kf->ay.pos = prev_y;
@@ -1997,9 +2084,9 @@ static bool                  s_has_cfo = false;
 static dltdoa_kalman_2d_t    s_kalman;
 static TickType_t            s_last_fix_tick = 0;
 
-/* LIS2DE12 HPF IMU ZUPT state (30 mg gentle-walk sensitivity / 900 ms genuine stillness holdoff) */
+/* LIS2DE12 HPF IMU ZUPT state (30 mg gentle-walk sensitivity / 600 ms stillness holdoff) */
 #define DLTDOA_IMU_MOVE_THS_MG   30
-#define DLTDOA_IMU_ZUPT_HOLD_MS  900U
+#define DLTDOA_IMU_ZUPT_HOLD_MS  600U
 static bool                  s_imu_available = false;
 static TickType_t            s_last_motion_tick = 0;
 static int16_t               s_last_acc_mg = 0;
@@ -2332,6 +2419,8 @@ typedef struct
     double   y_m;
     double   rms_m;
     double   mean_dist_m;
+    double   outside_dist_m;
+    bool     wall_clamped;
     uint8_t  anchor_count;
     uint16_t block_idx;
     uint8_t  round_idx;
@@ -2341,6 +2430,9 @@ typedef struct
 static dltdoa_cand_fix_t s_block_best;
 static uint8_t           s_locked_zone_rr = 0xFFU;
 static uint8_t           s_cfo_rej_cnt    = 0U;
+static double            s_cfo_win[5];
+static uint8_t           s_cfo_win_cnt    = 0U;
+static uint8_t           s_cfo_win_idx    = 0U;
 static dltdoa_pair_eq_t  s_blk_pairs[DLTDOA_MAX_BLK_PAIRS];
 static uint8_t           s_blk_pair_cnt   = 0U;
 static uint8_t           s_blk_round_mask = 0U;
@@ -2351,6 +2443,25 @@ static uint8_t           s_blk_uniq_cnt   = 0U;
 static uint16_t          s_blk_last_idx   = 0U;
 static uint8_t           s_blk_dom_rr     = 0U;
 static bool              s_blk_any_final  = false;
+
+static double cfo_window_median(void)
+{
+    double tmp[5];
+    uint8_t n = s_cfo_win_cnt;
+    for (uint8_t i = 0; i < n; i++) tmp[i] = s_cfo_win[i];
+    for (uint8_t i = 1U; i < n; i++)
+    {
+        double key = tmp[i];
+        int j = (int)i - 1;
+        while (j >= 0 && tmp[j] > key)
+        {
+            tmp[j + 1] = tmp[j];
+            j--;
+        }
+        tmp[j + 1] = key;
+    }
+    return tmp[n / 2U];
+}
 
 static void blk_add_uniq_anchor(uint16_t mac, double x_m, double y_m)
 {
@@ -2376,19 +2487,22 @@ static void block_best_reset(void)
     s_blk_any_final  = false;
 }
 
-static double zone_cand_score(uint8_t anchor_count, double rms_m, double mean_dist_m, uint8_t round_idx)
+static double zone_cand_score(uint8_t anchor_count, double rms_m,
+                              double mean_dist_m, double outside_dist_m,
+                              bool wall_clamped, uint8_t round_idx)
 {
-    double anchor_bonus = (anchor_count >= 4U)
-                              ? (0.85 + 0.15 * (double)((anchor_count > 7U) ? 3U : (anchor_count - 4U)))
-                              : 0.0;
+    double anchor_bonus = (anchor_count >= 4U && outside_dist_m < 2.5)
+                              ? 0.65
+                              : ((anchor_count >= 4U) ? 0.15 : 0.0);
     double rms_pen = (anchor_count >= 4U)
                          ? ((rms_m > 0.35) ? (1.2 * (rms_m - 0.35)) : 0.0)
                          : ((rms_m > 0.15) ? (2.5 * (rms_m - 0.15)) : 0.0);
-    /* Proximity term (-0.22/m) guarantees Tag immediately hands off to whichever Zone cluster
-     * the user walks into instead of staying stuck on the initial locked Zone across the building! */
-    double dist_pen   = 0.22 * mean_dist_m;
-    double lock_bonus = (round_idx == s_locked_zone_rr) ? 0.12 : 0.0;
-    return anchor_bonus + lock_bonus - rms_pen - dist_pen;
+    /* Heavily penalize fixes outside this Zone's own anchor polygon or wall-clamped exterior ghosts
+     * so a weak far-away Zone (e.g. R0 slammed to Y=-0.30) NEVER pulls Tag backward! */
+    double outside_pen = 0.35 * outside_dist_m + ((wall_clamped && outside_dist_m > 2.0) ? 1.00 : 0.0);
+    double dist_pen    = 0.16 * mean_dist_m;
+    double lock_bonus  = (round_idx == s_locked_zone_rr) ? 0.28 : 0.0;
+    return anchor_bonus + lock_bonus - rms_pen - outside_pen - dist_pen;
 }
 
 static void round_evaluate_candidate(void)
@@ -2398,7 +2512,7 @@ static void round_evaluate_candidate(void)
         return;
     }
 
-    /* Update CFO scale from ANY Poll + Final DS-TWR pair with +/-2.5 ppm glitch gate */
+    /* Update active-PLL CFO scale from Poll + Final DS-TWR pair via 5-sample median + +/-2.5 ppm gate */
     if (s_round.has_final)
     {
         int64_t d_rx = diff_ts40(s_round.final_rx_ticks, s_round.poll_rx_ticks);
@@ -2408,15 +2522,20 @@ static void round_evaluate_candidate(void)
             double ratio = (double)d_tx / (double)d_rx;
             if (fabs(ratio - 1.0) < 150e-6)
             {
+                s_cfo_win[s_cfo_win_idx] = ratio;
+                s_cfo_win_idx = (uint8_t)((s_cfo_win_idx + 1U) % 5U);
+                if (s_cfo_win_cnt < 5U) s_cfo_win_cnt++;
+                double med = cfo_window_median();
+
                 if (!s_has_cfo)
                 {
-                    s_cfo_scale   = ratio;
+                    s_cfo_scale   = med;
                     s_has_cfo     = true;
                     s_cfo_rej_cnt = 0U;
                 }
-                else if (fabs(ratio - s_cfo_scale) < 2.5e-6 || s_cfo_rej_cnt >= 6U)
+                else if (fabs(med - s_cfo_scale) < 2.5e-6 || s_cfo_rej_cnt >= 6U)
                 {
-                    s_cfo_scale   = 0.90 * s_cfo_scale + 0.10 * ratio;
+                    s_cfo_scale   = 0.90 * s_cfo_scale + 0.10 * med;
                     s_cfo_rej_cnt = 0U;
                 }
                 else
@@ -2546,7 +2665,8 @@ static void round_evaluate_candidate(void)
     double x_m = 0.0, y_m = 0.0, rms_m = 0.0;
     uint8_t used_anc = s_round.count;
     if (solve_tdoa_2d_ex(s_round.meas, s_round.count, s_cfo_scale, DLTDOA_TAG_Z_M,
-                         init_x, init_y, prior_x, prior_y, &x_m, &y_m, &rms_m, &used_anc))
+                         init_x, init_y, prior_x, prior_y, s_kalman.initialized,
+                         &x_m, &y_m, &rms_m, &used_anc))
     {
         double d_sum = 0.0;
         uint8_t d_cnt = 0U;
@@ -2564,23 +2684,28 @@ static void round_evaluate_candidate(void)
             double init_d = hypot(x_m - s_round.meas[0].x_m, y_m - s_round.meas[0].y_m);
             mean_d = 0.65 * mean_d + 0.35 * init_d;
         }
+        double out_d   = anc_outside_box(s_round.meas, s_round.count, x_m, y_m);
+        bool   w_clamp = anc_is_wall_clamped(x_m, y_m);
 
-        double cand_score = zone_cand_score(used_anc, rms_m, mean_d, s_round.round_idx);
+        double cand_score = zone_cand_score(used_anc, rms_m, mean_d, out_d, w_clamp, s_round.round_idx);
         double best_score = s_block_best.valid
                                 ? zone_cand_score(s_block_best.anchor_count, s_block_best.rms_m,
-                                                  s_block_best.mean_dist_m, s_block_best.round_idx)
+                                                  s_block_best.mean_dist_m, s_block_best.outside_dist_m,
+                                                  s_block_best.wall_clamped, s_block_best.round_idx)
                                 : -1e9;
         if (!s_block_best.valid || cand_score > best_score)
         {
-            s_block_best.valid        = true;
-            s_block_best.x_m          = x_m;
-            s_block_best.y_m          = y_m;
-            s_block_best.rms_m        = rms_m;
-            s_block_best.mean_dist_m  = mean_d;
-            s_block_best.anchor_count = used_anc;
-            s_block_best.block_idx    = s_round.block_idx;
-            s_block_best.round_idx    = s_round.round_idx;
-            s_block_best.has_final    = s_round.has_final;
+            s_block_best.valid          = true;
+            s_block_best.x_m            = x_m;
+            s_block_best.y_m            = y_m;
+            s_block_best.rms_m          = rms_m;
+            s_block_best.mean_dist_m    = mean_d;
+            s_block_best.outside_dist_m = out_d;
+            s_block_best.wall_clamped   = w_clamp;
+            s_block_best.anchor_count   = used_anc;
+            s_block_best.block_idx      = s_round.block_idx;
+            s_block_best.round_idx      = s_round.round_idx;
+            s_block_best.has_final      = s_round.has_final;
         }
     }
 }
@@ -2589,18 +2714,14 @@ static void round_finish_and_solve(void)
 {
     round_evaluate_candidate();
 
-    /* Evaluate Multi-Round Block Fusion across Rounds 0/1/2 when >= 2 Rounds contributed >= 3 equations
-     * across >= 4 unique anchors and no close 4-anchor single-zone fix already dominates */
+    /* Use Multi-Round Block Fusion strictly as fallback when NO single Zone solved >= 3 anchors
+     * so anchor subsets never ping-pong between single-Zone and multi-Round fixes! */
     uint8_t n_rounds_mask = 0U;
     for (uint8_t b = 0; b < 8U; b++)
     {
         if (s_blk_round_mask & (1U << b)) n_rounds_mask++;
     }
-    bool have_close_4anc = s_block_best.valid &&
-                           s_block_best.anchor_count >= 4U &&
-                           s_block_best.rms_m <= 0.28 &&
-                           s_block_best.mean_dist_m <= 4.0;
-    if (!have_close_4anc && n_rounds_mask >= 2U && s_blk_pair_cnt >= 3U && s_blk_uniq_cnt >= 4U)
+    if (!s_block_best.valid && n_rounds_mask >= 2U && s_blk_pair_cnt >= 3U && s_blk_uniq_cnt >= 4U)
     {
         double ucx = 0.0, ucy = 0.0;
         for (uint8_t i = 0; i < s_blk_uniq_cnt; i++)
@@ -2617,39 +2738,17 @@ static void round_finish_and_solve(void)
         if (solve_tdoa_multi_round_2d(s_blk_pairs, s_blk_pair_cnt, DLTDOA_TAG_Z_M,
                                       ucx, ucy, pr_x, pr_y, &jx, &jy, &jrms))
         {
-            /* Mean distance to the 4 closest unique anchors heard in this block */
-            double best_d[4] = { 99.0, 99.0, 99.0, 99.0 };
-            for (uint8_t i = 0; i < s_blk_uniq_cnt; i++)
-            {
-                double d = hypot(jx - s_blk_uniq_x[i], jy - s_blk_uniq_y[i]);
-                for (uint8_t k = 0; k < 4U; k++)
-                {
-                    if (d < best_d[k])
-                    {
-                        for (uint8_t s = 3U; s > k; s--) best_d[s] = best_d[s - 1U];
-                        best_d[k] = d;
-                        break;
-                    }
-                }
-            }
-            double j_dist = 0.25 * (best_d[0] + best_d[1] + best_d[2] + best_d[3]);
-            double j_score = zone_cand_score(s_blk_uniq_cnt, jrms, j_dist, s_blk_dom_rr);
-            double cur_score = s_block_best.valid
-                                   ? zone_cand_score(s_block_best.anchor_count, s_block_best.rms_m,
-                                                     s_block_best.mean_dist_m, s_block_best.round_idx)
-                                   : -1e9;
-            if (!s_block_best.valid || j_score > cur_score)
-            {
-                s_block_best.valid        = true;
-                s_block_best.x_m          = jx;
-                s_block_best.y_m          = jy;
-                s_block_best.rms_m        = jrms;
-                s_block_best.mean_dist_m  = j_dist;
-                s_block_best.anchor_count = s_blk_uniq_cnt;
-                s_block_best.block_idx    = s_blk_last_idx;
-                s_block_best.round_idx    = s_blk_dom_rr;
-                s_block_best.has_final    = s_blk_any_final;
-            }
+            s_block_best.valid          = true;
+            s_block_best.x_m            = jx;
+            s_block_best.y_m            = jy;
+            s_block_best.rms_m          = jrms;
+            s_block_best.mean_dist_m    = 3.0;
+            s_block_best.outside_dist_m = 0.0;
+            s_block_best.wall_clamped   = anc_is_wall_clamped(jx, jy);
+            s_block_best.anchor_count   = s_blk_uniq_cnt;
+            s_block_best.block_idx      = s_blk_last_idx;
+            s_block_best.round_idx      = s_blk_dom_rr;
+            s_block_best.has_final      = s_blk_any_final;
         }
     }
 
@@ -2908,6 +3007,8 @@ void dltdoa_rx_init(void)
     s_cfo_scale        = 1.0;
     s_has_cfo          = false;
     s_cfo_rej_cnt      = 0U;
+    s_cfo_win_cnt      = 0U;
+    s_cfo_win_idx      = 0U;
     s_locked_zone_rr   = 0xFFU;
     kalman_2d_reset(&s_kalman);
     s_last_fix_tick    = 0;
