@@ -96,6 +96,8 @@ typedef struct
     int32_t           y_mm;
     int32_t           z_mm;
     uint32_t          reply_time_ticks;
+    double            rssi_dbm;
+    double            fp_dbm;
 } dltdoa_dtm_t;
 
 /* Solved 2D position result */
@@ -121,6 +123,7 @@ typedef struct
     double   x_m;
     double   y_m;
     double   z_m;
+    double   eff_rssi_dbm;
     bool     has_coord;
 } dltdoa_meas_t;
 
