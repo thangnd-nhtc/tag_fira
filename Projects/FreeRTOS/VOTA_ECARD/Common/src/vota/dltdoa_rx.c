@@ -30,6 +30,7 @@
 #include "beacon_frame.h"
 #include "uwb_frame.h"
 #include "wdt_timer.h"
+#include "button_led.h"
 #include "lis2de12_lib.h"
 #include "SEGGER_RTT.h"
 #include "FreeRTOS.h"
@@ -2215,6 +2216,8 @@ static uint8_t               s_ble_anchor_rr = 0;
 static uint32_t              s_rx_good_total = 0;
 static uint32_t              s_rx_err_total = 0;
 static uint32_t              s_fix_total = 0;
+static TickType_t            s_led_last_hb_tick = 0;
+static uint32_t              s_led_pending_pulse_ms = 0;
 
 /* QM33 / DW3000 Ch9 BPRF SP1 configuration matching QM35 DL-TDoA anchors */
 static dwt_config_t s_dltdoa_uwb_cfg = {
@@ -3105,6 +3108,11 @@ static void round_finish_and_solve(void)
                imu_str, (int)s_last_acc_mg);
 
     ble_broadcast_fix(&s_last_fix);
+    if ((now_tick - s_led_last_hb_tick) >= pdMS_TO_TICKS(1000U))
+    {
+        s_led_last_hb_tick     = now_tick;
+        s_led_pending_pulse_ms = 40U;
+    }
     block_best_reset();
 }
 
@@ -3401,6 +3409,17 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire)
 static void sleep_with_wdt(uint32_t sleep_ms)
 {
     uint32_t rem = sleep_ms;
+    if (s_led_pending_pulse_ms > 0U && rem >= 10U)
+    {
+        uint32_t pulse = (rem > s_led_pending_pulse_ms) ? s_led_pending_pulse_ms : rem;
+        s_led_pending_pulse_ms = 0U;
+        LED1_OFF();
+        LED2_ON();
+        vTaskDelay(pdMS_TO_TICKS(pulse));
+        LED2_OFF();
+        dltdoa_feed_all_wdt();
+        rem -= pulse;
+    }
     while (rem > 0U)
     {
         uint32_t chunk = (rem > 200U) ? 200U : rem;
@@ -3431,9 +3450,13 @@ void dltdoa_rx_init(void)
     s_last_fix_tick    = 0;
     s_miss_count       = 0;
     s_dump_count       = 0;
-    s_rx_good_total    = 0;
-    s_rx_err_total     = 0;
-    s_fix_total        = 0;
+    s_rx_good_total        = 0;
+    s_rx_err_total         = 0;
+    s_fix_total            = 0;
+    s_led_last_hb_tick     = xTaskGetTickCount();
+    s_led_pending_pulse_ms = 40U;
+    LED1_OFF();
+    LED2_OFF();
 
     /* Initialize LIS2DE12 HPF accelerometer for Kalman ZUPT (safe non-blocking fallback) */
     s_imu_available    = lis2_init_dltdoa();
@@ -3498,6 +3521,11 @@ void dltdoa_rx_step(void)
                 s_hb_tick = now;
                 DLTDOA_LOG("[DLTDOA] ACQUIRE... rx_ok=%lu rx_err=%lu\r\n",
                            (unsigned long)s_rx_good_total, (unsigned long)s_rx_err_total);
+                LED1_OFF();
+                LED2_ON();
+                vTaskDelay(pdMS_TO_TICKS(35U));
+                LED2_OFF();
+                dltdoa_feed_all_wdt();
             }
         }
         return;
@@ -3538,6 +3566,12 @@ void dltdoa_rx_step(void)
         s_miss_count++;
         /* Advance synthetic poll tick so next wake stays phase-aligned */
         s_last_poll_tick += pdMS_TO_TICKS(period_ms);
+        TickType_t miss_now = xTaskGetTickCount();
+        if ((miss_now - s_led_last_hb_tick) >= pdMS_TO_TICKS(2000U))
+        {
+            s_led_last_hb_tick     = miss_now;
+            s_led_pending_pulse_ms = 35U;
+        }
         if (s_miss_count >= DLTDOA_MISS_RESYNC_MAX)
         {
             DLTDOA_LOG("[DLTDOA] SYNC LOST (%u misses) -> ACQUIRE\r\n", s_miss_count);
