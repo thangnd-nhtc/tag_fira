@@ -67,11 +67,18 @@ extern void reset_DWIC(void);
 #define DLTDOA_ROUND_TAIL_MS    16U   /* Keep RX open >= 16 ms after Poll to guarantee Resp + Final */
 #define DLTDOA_MISS_RESYNC_MAX  4U    /* Consecutive missed blocks before ACQUIRE */
 
-/* Soft room bounds (meters) matching 9.75 x 13.75 m office floorplan */
-#define DLTDOA_ROOM_MIN_X       (-0.30)
-#define DLTDOA_ROOM_MAX_X       (10.05)
-#define DLTDOA_ROOM_MIN_Y       (-0.30)
-#define DLTDOA_ROOM_MAX_Y       (14.05)
+/* Fallback soft bounds (meters) used only before dynamic anchor bounds populate */
+#define DLTDOA_ROOM_MIN_X       (-2.00)
+#define DLTDOA_ROOM_MAX_X       (25.00)
+#define DLTDOA_ROOM_MIN_Y       (-2.00)
+#define DLTDOA_ROOM_MAX_Y       (25.00)
+
+/* Dynamic local map bounds derived from known anchor coordinates (+/- 2.0 m margin) */
+static double s_dyn_min_x = DLTDOA_ROOM_MIN_X;
+static double s_dyn_max_x = DLTDOA_ROOM_MAX_X;
+static double s_dyn_min_y = DLTDOA_ROOM_MIN_Y;
+static double s_dyn_max_y = DLTDOA_ROOM_MAX_Y;
+static bool   s_has_dyn_bounds = false;
 
 #define DLTDOA_RX_BUF_SIZE      144U
 #define DLTDOA_TAG_Z_M          1.10
@@ -1261,18 +1268,38 @@ static void compute_wls_weights(const dltdoa_meas_t *ref,
     for (uint8_t e = 0; e < n_eq; e++) out_w[e] *= scale;
 }
 
+static void compute_geom_cov_2d(double h00, double h01, double h11, double sigma_fit,
+                                double *out_xx, double *out_xy, double *out_yy)
+{
+    double reg00 = h00 + 0.04;
+    double reg11 = h11 + 0.04;
+    double det   = reg00 * reg11 - h01 * h01;
+    if (det < 1e-6) det = 1e-6;
+    double s2    = sigma_fit * sigma_fit;
+    double cxx   = clamp_d(s2 * (reg11 / det), 1e-4, 4.0);
+    double cyy   = clamp_d(s2 * (reg00 / det), 1e-4, 4.0);
+    double max_o = 0.92 * sqrt(cxx * cyy);
+    double cxy   = clamp_d(s2 * (-h01 / det), -max_o, max_o);
+    if (out_xx != NULL) *out_xx = cxx;
+    if (out_xy != NULL) *out_xy = cxy;
+    if (out_yy != NULL) *out_yy = cyy;
+}
+
 static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
                                  const dltdoa_meas_t *meas,
                                  const uint8_t *idx_map,
                                  const double *dd,
                                  uint8_t n_eq,
                                  double tag_z_m,
+                                 double b_min_x, double b_max_x,
+                                 double b_min_y, double b_max_y,
                                  double prior_x, double prior_y,
                                  double prior_w,
                                  double rssi_seed_x, double rssi_seed_y,
                                  double guess_seed_x, double guess_seed_y,
                                  double *out_x, double *out_y,
-                                 double *out_tdoa_rms, double *out_obj_rms)
+                                 double *out_tdoa_rms, double *out_obj_rms,
+                                 double *out_h00, double *out_h01, double *out_h11)
 {
     double cx = ref->x_m, cy = ref->y_m;
     for (uint8_t e = 0; e < n_eq; e++)
@@ -1296,11 +1323,12 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
     double w2 = prior_w * prior_w;
     bool have_best = false;
     double best_x = cx, best_y = cy, best_tdoa_rms = 1e30, best_obj_rms = 1e30;
+    double best_h00 = 0.0, best_h01 = 0.0, best_h11 = 0.0;
 
     for (int s = 0; s < 4; s++)
     {
-        double x = clamp_d(starts[s][0], DLTDOA_ROOM_MIN_X, DLTDOA_ROOM_MAX_X);
-        double y = clamp_d(starts[s][1], DLTDOA_ROOM_MIN_Y, DLTDOA_ROOM_MAX_Y);
+        double x = clamp_d(starts[s][0], b_min_x, b_max_x);
+        double y = clamp_d(starts[s][1], b_min_y, b_max_y);
         double lambda = 1e-2;
         double dz0 = tag_z_m - ref->z_m;
 
@@ -1360,8 +1388,8 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
                 step_y *= sc;
             }
 
-            double nx = clamp_d(x + step_x, DLTDOA_ROOM_MIN_X, DLTDOA_ROOM_MAX_X);
-            double ny = clamp_d(y + step_y, DLTDOA_ROOM_MIN_Y, DLTDOA_ROOM_MAX_Y);
+            double nx = clamp_d(x + step_x, b_min_x, b_max_x);
+            double ny = clamp_d(y + step_y, b_min_y, b_max_y);
 
             double ndx0 = nx - ref->x_m, ndy0 = ny - ref->y_m;
             double nr0 = sqrt(ndx0 * ndx0 + ndy0 * ndy0 + dz0 * dz0);
@@ -1392,19 +1420,26 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
             }
         }
 
-        /* Evaluate RSSI-weighted TDoA RMS and regularized objective RMS at converged point */
+        /* Evaluate RSSI-weighted TDoA RMS, objective RMS, and 2x2 Fisher matrix at converged point */
         double fdx0 = x - ref->x_m, fdy0 = y - ref->y_m;
         double fr0 = sqrt(fdx0 * fdx0 + fdy0 * fdy0 + dz0 * dz0);
         if (fr0 < 1e-4) fr0 = 1e-4;
         double tdoa_sq = 0.0;
+        double fh00 = 0.0, fh01 = 0.0, fh11 = 0.0;
         for (uint8_t e = 0; e < n_eq; e++)
         {
             const dltdoa_meas_t *a = &meas[idx_map[e]];
             double fdxi = x - a->x_m, fdyi = y - a->y_m, fdzi = tag_z_m - a->z_m;
             double fri = sqrt(fdxi * fdxi + fdyi * fdyi + fdzi * fdzi);
             if (fri < 1e-4) fri = 1e-4;
-            double r = dd[e] - (fri - fr0);
-            tdoa_sq += weights[e] * r * r;
+            double r  = dd[e] - (fri - fr0);
+            double we = weights[e];
+            tdoa_sq += we * r * r;
+            double jx = (fdxi / fri) - (fdx0 / fr0);
+            double jy = (fdyi / fri) - (fdy0 / fr0);
+            fh00 += we * jx * jx;
+            fh01 += we * jx * jy;
+            fh11 += we * jy * jy;
         }
         double tdoa_rms = sqrt(tdoa_sq / (double)n_eq);
         double obj_sq   = tdoa_sq + w2 * ((x - prior_x) * (x - prior_x) + (y - prior_y) * (y - prior_y));
@@ -1417,6 +1452,9 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
             best_y        = y;
             best_tdoa_rms = tdoa_rms;
             best_obj_rms  = obj_rms;
+            best_h00      = fh00;
+            best_h01      = fh01;
+            best_h11      = fh11;
         }
     }
 
@@ -1428,6 +1466,9 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
     *out_y        = best_y;
     *out_tdoa_rms = best_tdoa_rms;
     *out_obj_rms  = best_obj_rms;
+    if (out_h00 != NULL) *out_h00 = best_h00;
+    if (out_h01 != NULL) *out_h01 = best_h01;
+    if (out_h11 != NULL) *out_h11 = best_h11;
     return true;
 }
 
@@ -1453,13 +1494,20 @@ static double anc_outside_box(const dltdoa_meas_t *meas, uint8_t count, double p
     return hypot(ox, oy);
 }
 
-static bool anc_is_wall_clamped(double px, double py)
+static bool anc_is_wall_clamped_bounds(double px, double py,
+                                       double b_min_x, double b_max_x,
+                                       double b_min_y, double b_max_y)
 {
-    return (px <= DLTDOA_ROOM_MIN_X + 0.05) || (px >= DLTDOA_ROOM_MAX_X - 0.05) ||
-           (py <= DLTDOA_ROOM_MIN_Y + 0.05) || (py >= DLTDOA_ROOM_MAX_Y - 0.05);
+    return (px <= b_min_x + 0.05) || (px >= b_max_x - 0.05) ||
+           (py <= b_min_y + 0.05) || (py >= b_max_y - 0.05);
 }
 
-/* Stateful per-pair 3-sample median + EMA TDoA range-difference pre-filter (matched 1:1 with iOS) */
+static bool anc_is_wall_clamped(double px, double py)
+{
+    return anc_is_wall_clamped_bounds(px, py, s_dyn_min_x, s_dyn_max_x, s_dyn_min_y, s_dyn_max_y);
+}
+
+/* Stateful per-pair 3-sample median + EMA TDoA range-difference pre-filter */
 typedef double (*dltdoa_pair_filter_fn_t)(uint16_t ref_mac, uint16_t obs_mac,
                                           double raw_dd_m, double baseline_m);
 
@@ -1469,7 +1517,8 @@ static bool solve_tdoa_2d_ex(const dltdoa_meas_t *meas, uint8_t count,
                              double guess_x, double guess_y, bool has_tracked_prior,
                              dltdoa_pair_filter_fn_t pair_filter_fn,
                              double *out_x, double *out_y, double *out_rms,
-                             uint8_t *out_used_anchors)
+                             uint8_t *out_used_anchors,
+                             double *out_cov_xx, double *out_cov_xy, double *out_cov_yy)
 {
     if (meas == NULL || count < 3U)
     {
@@ -1480,6 +1529,26 @@ static bool solve_tdoa_2d_ex(const dltdoa_meas_t *meas, uint8_t count,
     if (!ref->valid || !ref->has_coord)
     {
         return false;
+    }
+
+    double b_min_x = s_has_dyn_bounds ? s_dyn_min_x : DLTDOA_ROOM_MIN_X;
+    double b_max_x = s_has_dyn_bounds ? s_dyn_max_x : DLTDOA_ROOM_MAX_X;
+    double b_min_y = s_has_dyn_bounds ? s_dyn_min_y : DLTDOA_ROOM_MIN_Y;
+    double b_max_y = s_has_dyn_bounds ? s_dyn_max_y : DLTDOA_ROOM_MAX_Y;
+    if (!s_has_dyn_bounds)
+    {
+        double amin_x = ref->x_m, amax_x = ref->x_m;
+        double amin_y = ref->y_m, amax_y = ref->y_m;
+        for (uint8_t i = 1U; i < count && i < DLTDOA_MAX_ANCHORS; i++)
+        {
+            if (!meas[i].valid || !meas[i].has_coord) continue;
+            if (meas[i].x_m < amin_x) amin_x = meas[i].x_m;
+            if (meas[i].x_m > amax_x) amax_x = meas[i].x_m;
+            if (meas[i].y_m < amin_y) amin_y = meas[i].y_m;
+            if (meas[i].y_m > amax_y) amax_y = meas[i].y_m;
+        }
+        b_min_x = amin_x - 2.0; b_max_x = amax_x + 2.0;
+        b_min_y = amin_y - 2.0; b_max_y = amax_y + 2.0;
     }
 
     double raw_dds[DLTDOA_MAX_ANCHORS];
@@ -1555,7 +1624,7 @@ static bool solve_tdoa_2d_ex(const dltdoa_meas_t *meas, uint8_t count,
         }
         else
         {
-            double limit = baselines[k] * 0.98;
+            double limit = baselines[k] * 0.99;
             if (limit < 0.2) limit = 0.2;
             if (filtered > limit)       filtered = limit;
             else if (filtered < -limit) filtered = -limit;
@@ -1570,9 +1639,6 @@ static bool solve_tdoa_2d_ex(const dltdoa_meas_t *meas, uint8_t count,
         return false;
     }
 
-    /* Distance-adaptive continuity prior (matched 1:1 with iOS DLTDOASolver.swift):
-     * When RSSI centroid shifts > 2.0 m from old Kalman state during walking, blend prior 70%
-     * toward rssi_prior with lighter weight so 3-anchor solves NEVER pull backward! */
     double cx_all = ref->x_m, cy_all = ref->y_m;
     for (uint8_t e = 0; e < n_eq; e++)
     {
@@ -1624,21 +1690,23 @@ static bool solve_tdoa_2d_ex(const dltdoa_meas_t *meas, uint8_t count,
     }
 
     double best_x = 0.0, best_y = 0.0, best_rms = 1e30, best_obj = 1e30;
+    double best_h00 = 0.0, best_h01 = 0.0, best_h11 = 0.0;
     bool ok = solve_tdoa_2d_subset(ref, meas, idx_map, dd, n_eq, tag_z_m,
+                                   b_min_x, b_max_x, b_min_y, b_max_y,
                                    prior_x, prior_y, p_w,
                                    r_seed_x, r_seed_y, g_seed_x, g_seed_y,
-                                   &best_x, &best_y, &best_rms, &best_obj);
+                                   &best_x, &best_y, &best_rms, &best_obj,
+                                   &best_h00, &best_h01, &best_h11);
     uint8_t used = (uint8_t)(n_eq + 1U);
 
-    /* Leave-one-out NLOS/sync outlier rejection on 4+ anchor rounds:
-     * Trigger on high RMS (> 0.45 m) OR when a wall-shadowed 4th anchor slams the fix onto
-     * the far room wall (> 4.0 m outside this Zone's own anchor polygon). */
-    double best_out_dist    = ok ? anc_outside_box(meas, count, best_x, best_y) : 99.0;
-    bool   best_wall_ext    = ok && anc_is_wall_clamped(best_x, best_y) && (best_out_dist > 4.0);
+    /* Leave-one-out NLOS/sync outlier rejection on 4+ anchor rounds (a0ee919) */
+    double best_out_dist = ok ? anc_outside_box(meas, count, best_x, best_y) : 99.0;
+    bool   best_wall_ext = ok && anc_is_wall_clamped_bounds(best_x, best_y, b_min_x, b_max_x, b_min_y, b_max_y) && (best_out_dist > 4.0);
     if (n_eq >= 3U && (!ok || best_rms > 0.45 || best_wall_ext))
     {
         bool   have_sub = false;
         double sub_bx = 0.0, sub_by = 0.0, sub_brms = 1e30, sub_brank = 1e30;
+        double sub_bh00 = 0.0, sub_bh01 = 0.0, sub_bh11 = 0.0;
         for (uint8_t drop = 0; drop < n_eq; drop++)
         {
             uint8_t sub_idx[DLTDOA_MAX_ANCHORS];
@@ -1652,13 +1720,15 @@ static bool solve_tdoa_2d_ex(const dltdoa_meas_t *meas, uint8_t count,
                 sn++;
             }
             double sx = 0.0, sy = 0.0, srms = 1e30, sobj = 1e30;
+            double sh00 = 0.0, sh01 = 0.0, sh11 = 0.0;
             if (solve_tdoa_2d_subset(ref, meas, sub_idx, sub_dd, sn, tag_z_m,
+                                     b_min_x, b_max_x, b_min_y, b_max_y,
                                      prior_x, prior_y, p_w_sub,
                                      r_seed_x, r_seed_y, g_seed_x, g_seed_y,
-                                     &sx, &sy, &srms, &sobj))
+                                     &sx, &sy, &srms, &sobj, &sh00, &sh01, &sh11))
             {
                 double c_out  = anc_outside_box(meas, count, sx, sy);
-                double c_wpen = (anc_is_wall_clamped(sx, sy) && c_out > 3.5) ? 2.5 : 0.0;
+                double c_wpen = (anc_is_wall_clamped_bounds(sx, sy, b_min_x, b_max_x, b_min_y, b_max_y) && c_out > 3.5) ? 2.5 : 0.0;
                 double rank   = sobj + 0.15 * c_out + c_wpen;
                 if (!have_sub || rank < sub_brank)
                 {
@@ -1667,6 +1737,9 @@ static bool solve_tdoa_2d_ex(const dltdoa_meas_t *meas, uint8_t count,
                     sub_by    = sy;
                     sub_brms  = srms;
                     sub_brank = rank;
+                    sub_bh00  = sh00;
+                    sub_bh01  = sh01;
+                    sub_bh11  = sh11;
                 }
             }
         }
@@ -1680,7 +1753,10 @@ static bool solve_tdoa_2d_ex(const dltdoa_meas_t *meas, uint8_t count,
                 best_x   = sub_bx;
                 best_y   = sub_by;
                 best_rms = sub_brms;
-                used     = n_eq; /* dropped 1 responder */
+                best_h00 = sub_bh00;
+                best_h01 = sub_bh01;
+                best_h11 = sub_bh11;
+                used     = n_eq;
                 ok       = true;
             }
         }
@@ -1691,15 +1767,18 @@ static bool solve_tdoa_2d_ex(const dltdoa_meas_t *meas, uint8_t count,
         return false;
     }
 
-    /* Reject severe wall-slammed exterior ghost fixes (> 5.0 m outside this Zone's own anchors)
-     * when we already have an established tracked position > 3.5 m away. */
     if (has_tracked_prior &&
-        anc_is_wall_clamped(best_x, best_y) &&
+        anc_is_wall_clamped_bounds(best_x, best_y, b_min_x, b_max_x, b_min_y, b_max_y) &&
         anc_outside_box(meas, count, best_x, best_y) > 5.0 &&
         hypot(best_x - guess_x, best_y - guess_y) > 3.5)
     {
         return false;
     }
+
+    double base_sig  = (used >= 4U) ? 0.32 : 0.58;
+    double excess    = (best_rms > 0.15) ? (best_rms - 0.15) : 0.0;
+    double sigma_fit = clamp_d(base_sig + 0.70 * excess, base_sig, 1.35);
+    compute_geom_cov_2d(best_h00, best_h01, best_h11, sigma_fit, out_cov_xx, out_cov_xy, out_cov_yy);
 
     *out_x   = best_x;
     *out_y   = best_y;
@@ -1713,56 +1792,219 @@ typedef struct
     double   ref_x, ref_y, ref_z;
     double   obs_x, obs_y, obs_z;
     double   dd_m;
+    double   eff_rssi_dbm;
     uint16_t ref_mac;
     uint16_t obs_mac;
     uint8_t  round_idx;
 } dltdoa_pair_eq_t;
 
-#define DLTDOA_MAX_BLK_PAIRS  16U
+#define DLTDOA_MAX_BLK_PAIRS  24U
+#define DLTDOA_TOP_LOCAL_PAIRS 12U
 
-/* Joint Multi-Round Within-Round Huber-LM 2D solver:
- * Fuses within-round (poll_r, resp_i) TDoA equations across Rounds 0/1/2 of the same 250ms block
- * (including 2-anchor partial Rounds) with zero inter-round clock sensitivity! */
-static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *pairs, uint8_t n_pairs,
-                                      double tag_z_m, double cx, double cy,
-                                      double prior_x, double prior_y,
-                                      double *out_x, double *out_y, double *out_rms)
+/* Always-On N-Zone Joint Cauchy-IRLS 2D solver + 2x2 GDOP Covariance R_geom:
+ * Ported 1:1 with iOS DLTDOASolver.solveMultiRound2D & Android DltdoaLmSolver.solveMultiRound2D:
+ * - Within-round (poll_r, resp_i) pairs across active Rounds within +/-4 rounds (+/-80 ms) of strongest Round.
+ * - O(1) Top-12 local RSSI/First-Path window (-12 dB) + soft exponential weights (zero zone hysteresis).
+ * - Zero Median-3/EMA pre-filter lag; Redescending Cauchy M-estimator (c=0.35 m) crushes NLOS to <3%.
+ * - Exports 2x2 geometric covariance R_geom for directional coupled 2D EKF filtering. */
+static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *all_pairs, uint8_t n_all,
+                                      double tag_z_m,
+                                      double rssi_prior_x, double rssi_prior_y, bool has_rssi_pr,
+                                      double guess_x, double guess_y, bool has_guess,
+                                      double *out_x, double *out_y, double *out_rms,
+                                      double *out_cov_xx, double *out_cov_xy, double *out_cov_yy,
+                                      uint8_t *out_rounds, uint8_t *out_anchors,
+                                      uint8_t *out_inliers, uint8_t *out_used_pairs,
+                                      double *out_mean_rssi, uint8_t *out_dom_rr)
 {
-    if (pairs == NULL || n_pairs < 3U)
+    if (all_pairs == NULL || n_all < 3U)
     {
         return false;
     }
 
-    const double w2 = 0.02 * 0.02;
-    const double huber_d = 0.45;
-    double seeds[5][2] = {
-        { cx, cy },
-        { prior_x, prior_y },
-        { 0.5 * (cx + pairs[0].ref_x), 0.5 * (cy + pairs[0].ref_y) },
-        { 0.5 * (cx + pairs[n_pairs - 1U].ref_x), 0.5 * (cy + pairs[n_pairs - 1U].ref_y) },
-        { 0.5 * (cx + pairs[n_pairs / 2U].obs_x), 0.5 * (cy + pairs[n_pairs / 2U].obs_y) }
-    };
-
-    bool   have_best = false;
-    double best_x = cx, best_y = cy, best_rms = 1e30, best_obj = 1e30;
-
-    for (uint8_t s = 0; s < 5U; s++)
+    /* Find strongest pair (peak hardware-FP-aware effective RSSI & its Round index) */
+    uint8_t best_idx = 0U;
+    double  max_rssi = all_pairs[0].eff_rssi_dbm;
+    for (uint8_t i = 1U; i < n_all; i++)
     {
-        double x = clamp_d(seeds[s][0], DLTDOA_ROOM_MIN_X, DLTDOA_ROOM_MAX_X);
-        double y = clamp_d(seeds[s][1], DLTDOA_ROOM_MIN_Y, DLTDOA_ROOM_MAX_Y);
+        if (all_pairs[i].eff_rssi_dbm > max_rssi)
+        {
+            max_rssi = all_pairs[i].eff_rssi_dbm;
+            best_idx = i;
+        }
+    }
+    uint8_t best_rr = all_pairs[best_idx].round_idx;
+
+    /* Select O(1) local Top-12 pairs within +/-4 rounds (+/-80 ms) and -12 dB (-16 dB fallback) */
+    uint8_t sel_idx[DLTDOA_TOP_LOCAL_PAIRS];
+    uint8_t n_sel = 0U;
+    uint8_t n_rounds = 0U;
+    uint8_t n_anchors = 0U;
+
+    for (uint8_t pass = 0U; pass < 2U; pass++)
+    {
+        double win_db  = (pass == 0U) ? 12.0 : 16.0;
+        double flr_dbm = (pass == 0U) ? -93.0 : -95.0;
+        double cutoff  = ((max_rssi - win_db) > flr_dbm) ? (max_rssi - win_db) : flr_dbm;
+
+        uint8_t cand[DLTDOA_MAX_BLK_PAIRS];
+        uint8_t n_cand = 0U;
+        for (uint8_t i = 0U; i < n_all && n_cand < DLTDOA_MAX_BLK_PAIRS; i++)
+        {
+            int rr_diff = (int)all_pairs[i].round_idx - (int)best_rr;
+            if (rr_diff < 0) rr_diff = -rr_diff;
+            if (rr_diff > 4) continue;
+            if (all_pairs[i].eff_rssi_dbm >= cutoff)
+            {
+                cand[n_cand++] = i;
+            }
+        }
+        /* Insertion sort candidates by descending eff_rssi_dbm */
+        for (uint8_t i = 1U; i < n_cand; i++)
+        {
+            uint8_t key = cand[i];
+            int j = (int)i - 1;
+            while (j >= 0 && all_pairs[cand[j]].eff_rssi_dbm < all_pairs[key].eff_rssi_dbm)
+            {
+                cand[j + 1] = cand[j];
+                j--;
+            }
+            cand[j + 1] = key;
+        }
+
+        n_sel = (n_cand > DLTDOA_TOP_LOCAL_PAIRS) ? DLTDOA_TOP_LOCAL_PAIRS : n_cand;
+        uint32_t rkeys[DLTDOA_TOP_LOCAL_PAIRS];
+        uint16_t amacs[24];
+        n_rounds  = 0U;
+        n_anchors = 0U;
+        for (uint8_t k = 0U; k < n_sel; k++)
+        {
+            sel_idx[k] = cand[k];
+            const dltdoa_pair_eq_t *eq = &all_pairs[cand[k]];
+            uint32_t rk = (((uint32_t)eq->round_idx) << 16) | (uint32_t)eq->ref_mac;
+            bool r_seen = false;
+            for (uint8_t r = 0U; r < n_rounds; r++)
+            {
+                if (rkeys[r] == rk) { r_seen = true; break; }
+            }
+            if (!r_seen && n_rounds < DLTDOA_TOP_LOCAL_PAIRS) rkeys[n_rounds++] = rk;
+
+            uint16_t pair_m[2] = { eq->ref_mac, eq->obs_mac };
+            for (uint8_t m = 0U; m < 2U; m++)
+            {
+                bool a_seen = false;
+                for (uint8_t a = 0U; a < n_anchors; a++)
+                {
+                    if (amacs[a] == pair_m[m]) { a_seen = true; break; }
+                }
+                if (!a_seen && n_anchors < 24U) amacs[n_anchors++] = pair_m[m];
+            }
+        }
+        if (n_rounds >= 2U && n_sel >= 3U && n_anchors >= 4U)
+        {
+            break;
+        }
+    }
+
+    if (n_rounds < 2U || n_sel < 3U || n_anchors < 4U)
+    {
+        return false;
+    }
+
+    /* Continuous soft exponential RSSI weights & dynamic bounds */
+    double raw_w[DLTDOA_TOP_LOCAL_PAIRS];
+    double norm_w[DLTDOA_TOP_LOCAL_PAIRS];
+    double sum_w = 0.0;
+    double amin_x = 1e9, amax_x = -1e9, amin_y = 1e9, amax_y = -1e9;
+    double lw_sum = 0.0, lx_sum = 0.0, ly_sum = 0.0;
+    double sum_rssi = 0.0;
+    for (uint8_t k = 0U; k < n_sel; k++)
+    {
+        const dltdoa_pair_eq_t *eq = &all_pairs[sel_idx[k]];
+        double w = clamp_d(exp((eq->eff_rssi_dbm - max_rssi) / 5.0), 0.12, 1.0);
+        raw_w[k] = w;
+        sum_w   += w;
+        lw_sum  += w;
+        lx_sum  += w * 0.5 * (eq->ref_x + eq->obs_x);
+        ly_sum  += w * 0.5 * (eq->ref_y + eq->obs_y);
+        sum_rssi += eq->eff_rssi_dbm;
+
+        if (eq->ref_x < amin_x) amin_x = eq->ref_x;
+        if (eq->ref_x > amax_x) amax_x = eq->ref_x;
+        if (eq->obs_x < amin_x) amin_x = eq->obs_x;
+        if (eq->obs_x > amax_x) amax_x = eq->obs_x;
+        if (eq->ref_y < amin_y) amin_y = eq->ref_y;
+        if (eq->ref_y > amax_y) amax_y = eq->ref_y;
+        if (eq->obs_y < amin_y) amin_y = eq->obs_y;
+        if (eq->obs_y > amax_y) amax_y = eq->obs_y;
+    }
+    if (sum_w <= 1e-6) return false;
+    double nscale = (double)n_sel / sum_w;
+    for (uint8_t k = 0U; k < n_sel; k++) norm_w[k] = raw_w[k] * nscale;
+
+    double b_min_x = s_has_dyn_bounds ? s_dyn_min_x : (amin_x - 2.0);
+    double b_max_x = s_has_dyn_bounds ? s_dyn_max_x : (amax_x + 2.0);
+    double b_min_y = s_has_dyn_bounds ? s_dyn_min_y : (amin_y - 2.0);
+    double b_max_y = s_has_dyn_bounds ? s_dyn_max_y : (amax_y + 2.0);
+
+    double local_cx = (lw_sum > 1e-6) ? (lx_sum / lw_sum) : (0.5 * (amin_x + amax_x));
+    double local_cy = (lw_sum > 1e-6) ? (ly_sum / lw_sum) : (0.5 * (amin_y + amax_y));
+    double prior_x, prior_y, prior_w;
+    if (has_guess && isfinite(guess_x) && isfinite(guess_y))
+    {
+        bool rssi_disagree = has_rssi_pr && (hypot(guess_x - rssi_prior_x, guess_y - rssi_prior_y) > 2.5);
+        prior_x = guess_x;
+        prior_y = guess_y;
+        prior_w = rssi_disagree ? 0.03 : 0.06;
+    }
+    else
+    {
+        prior_x = has_rssi_pr ? rssi_prior_x : local_cx;
+        prior_y = has_rssi_pr ? rssi_prior_y : local_cy;
+        prior_w = 0.02;
+    }
+
+    const double w2        = prior_w * prior_w;
+    const double huber_d   = 0.45;
+    const double cauchy_c  = 0.35;
+    const double cauchy_c2 = cauchy_c * cauchy_c;
+
+    double seeds[7][2];
+    uint8_t n_seeds = 0U;
+    seeds[n_seeds][0] = local_cx; seeds[n_seeds][1] = local_cy; n_seeds++;
+    if (has_guess)   { seeds[n_seeds][0] = guess_x;      seeds[n_seeds][1] = guess_y;      n_seeds++; }
+    if (has_rssi_pr) { seeds[n_seeds][0] = rssi_prior_x; seeds[n_seeds][1] = rssi_prior_y; n_seeds++; }
+    for (uint8_t k = 0U; k < n_sel && k < 4U && n_seeds < 7U; k++)
+    {
+        const dltdoa_pair_eq_t *eq = &all_pairs[sel_idx[k]];
+        seeds[n_seeds][0] = 0.5 * (eq->ref_x + eq->obs_x);
+        seeds[n_seeds][1] = 0.5 * (eq->ref_y + eq->obs_y);
+        n_seeds++;
+    }
+
+    bool    have_best    = false;
+    double  best_x       = local_cx, best_y = local_cy;
+    double  best_rms     = 1e30, best_obj = 1e30;
+    double  best_h00     = 0.0, best_h01 = 0.0, best_h11 = 0.0;
+    uint8_t best_inliers = 0U;
+
+    for (uint8_t s = 0U; s < n_seeds; s++)
+    {
+        double x = clamp_d(seeds[s][0], b_min_x, b_max_x);
+        double y = clamp_d(seeds[s][1], b_min_y, b_max_y);
         double lambda = 1e-2;
 
-        for (uint8_t iter = 0; iter < 28U; iter++)
+        for (uint8_t iter = 0U; iter < 30U; iter++)
         {
-            bool use_huber = (iter >= 6U);
+            bool use_cauchy = (iter >= 6U);
             double cur_obj = w2 * ((x - prior_x) * (x - prior_x) + (y - prior_y) * (y - prior_y));
             double h00 = w2, h01 = 0.0, h11 = w2;
             double g0  = -w2 * (x - prior_x);
             double g1  = -w2 * (y - prior_y);
 
-            for (uint8_t e = 0; e < n_pairs; e++)
+            for (uint8_t k = 0U; k < n_sel; k++)
             {
-                const dltdoa_pair_eq_t *eq = &pairs[e];
+                const dltdoa_pair_eq_t *eq = &all_pairs[sel_idx[k]];
                 double dx0 = x - eq->ref_x, dy0 = y - eq->ref_y, dz0 = tag_z_m - eq->ref_z;
                 double dxi = x - eq->obs_x, dyi = y - eq->obs_y, dzi = tag_z_m - eq->obs_z;
                 double r0  = sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
@@ -1770,17 +2012,23 @@ static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *pairs, uint8_t n_p
                 if (r0 < 1e-4) r0 = 1e-4;
                 if (ri < 1e-4) ri = 1e-4;
 
-                double res = eq->dd_m - (ri - r0);
+                double res  = eq->dd_m - (ri - r0);
                 double ares = fabs(res);
-                double w = 1.0;
-                if (use_huber && ares > huber_d)
+                double w    = norm_w[k];
+                if (use_cauchy)
                 {
-                    cur_obj += 2.0 * huber_d * ares - huber_d * huber_d;
-                    w = huber_d / ares;
+                    double ratio2 = (res * res) / cauchy_c2;
+                    cur_obj += w * cauchy_c2 * log(1.0 + ratio2);
+                    w /= (1.0 + ratio2);
+                }
+                else if (ares > huber_d)
+                {
+                    cur_obj += w * (2.0 * huber_d * ares - huber_d * huber_d);
+                    w *= (huber_d / ares);
                 }
                 else
                 {
-                    cur_obj += res * res;
+                    cur_obj += w * res * res;
                 }
 
                 double jx = (dxi / ri) - (dx0 / r0);
@@ -1803,33 +2051,37 @@ static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *pairs, uint8_t n_p
             double step_x = ( a11 * g0 - h01 * g1) / det;
             double step_y = (-h01 * g0 + a00 * g1) / det;
             double snorm  = hypot(step_x, step_y);
-            if (snorm > 1.3)
+            if (snorm > 1.2)
             {
-                step_x = step_x / snorm * 1.3;
-                step_y = step_y / snorm * 1.3;
+                step_x = step_x / snorm * 1.2;
+                step_y = step_y / snorm * 1.2;
             }
 
-            double nx = clamp_d(x + step_x, DLTDOA_ROOM_MIN_X, DLTDOA_ROOM_MAX_X);
-            double ny = clamp_d(y + step_y, DLTDOA_ROOM_MIN_Y, DLTDOA_ROOM_MAX_Y);
+            double nx = clamp_d(x + step_x, b_min_x, b_max_x);
+            double ny = clamp_d(y + step_y, b_min_y, b_max_y);
             double new_obj = w2 * ((nx - prior_x) * (nx - prior_x) + (ny - prior_y) * (ny - prior_y));
-            for (uint8_t e = 0; e < n_pairs; e++)
+            for (uint8_t k = 0U; k < n_sel; k++)
             {
-                const dltdoa_pair_eq_t *eq = &pairs[e];
+                const dltdoa_pair_eq_t *eq = &all_pairs[sel_idx[k]];
                 double dx0 = nx - eq->ref_x, dy0 = ny - eq->ref_y, dz0 = tag_z_m - eq->ref_z;
                 double dxi = nx - eq->obs_x, dyi = ny - eq->obs_y, dzi = tag_z_m - eq->obs_z;
                 double r0  = sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
                 double ri  = sqrt(dxi * dxi + dyi * dyi + dzi * dzi);
                 if (r0 < 1e-4) r0 = 1e-4;
                 if (ri < 1e-4) ri = 1e-4;
-                double res = eq->dd_m - (ri - r0);
+                double res  = eq->dd_m - (ri - r0);
                 double ares = fabs(res);
-                if (use_huber && ares > huber_d)
+                if (use_cauchy)
                 {
-                    new_obj += 2.0 * huber_d * ares - huber_d * huber_d;
+                    new_obj += norm_w[k] * cauchy_c2 * log(1.0 + (res * res) / cauchy_c2);
+                }
+                else if (ares > huber_d)
+                {
+                    new_obj += norm_w[k] * (2.0 * huber_d * ares - huber_d * huber_d);
                 }
                 else
                 {
-                    new_obj += res * res;
+                    new_obj += norm_w[k] * res * res;
                 }
             }
 
@@ -1838,20 +2090,22 @@ static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *pairs, uint8_t n_p
                 x = nx;
                 y = ny;
                 lambda *= 0.5;
-                if (lambda < 1e-5) lambda = 1e-5;
-                if (snorm < 1e-4) break;
+                if (lambda < 1e-4) lambda = 1e-4;
+                if (use_cauchy && snorm < 1e-4) break;
             }
             else
             {
                 lambda *= 3.0;
-                if (lambda > 1e4) break;
+                if (lambda > 1e3) break;
             }
         }
 
-        double sq = 0.0;
-        for (uint8_t e = 0; e < n_pairs; e++)
+        double wsq = 0.0, wsum = 0.0, obj = w2 * ((x - prior_x) * (x - prior_x) + (y - prior_y) * (y - prior_y));
+        double fh00 = 0.0, fh01 = 0.0, fh11 = 0.0;
+        uint8_t inliers = 0U;
+        for (uint8_t k = 0U; k < n_sel; k++)
         {
-            const dltdoa_pair_eq_t *eq = &pairs[e];
+            const dltdoa_pair_eq_t *eq = &all_pairs[sel_idx[k]];
             double dx0 = x - eq->ref_x, dy0 = y - eq->ref_y, dz0 = tag_z_m - eq->ref_z;
             double dxi = x - eq->obs_x, dyi = y - eq->obs_y, dzi = tag_z_m - eq->obs_z;
             double r0  = sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
@@ -1859,27 +2113,51 @@ static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *pairs, uint8_t n_p
             if (r0 < 1e-4) r0 = 1e-4;
             if (ri < 1e-4) ri = 1e-4;
             double res = eq->dd_m - (ri - r0);
-            sq += res * res;
+            if (fabs(res) <= 0.75) inliers++;
+            double ratio2 = (res * res) / cauchy_c2;
+            obj += norm_w[k] * cauchy_c2 * log(1.0 + ratio2);
+            double cw = norm_w[k] / (1.0 + ratio2);
+            wsq  += cw * res * res;
+            wsum += cw;
+            double jx = (dxi / ri) - (dx0 / r0);
+            double jy = (dyi / ri) - (dy0 / r0);
+            fh00 += cw * jx * jx;
+            fh01 += cw * jx * jy;
+            fh11 += cw * jy * jy;
         }
-        double rms = sqrt(sq / (double)n_pairs);
-        double obj = sqrt((sq + w2 * ((x - prior_x) * (x - prior_x) + (y - prior_y) * (y - prior_y))) / (double)n_pairs);
-        if (isfinite(x) && isfinite(y) && isfinite(rms) && (!have_best || obj < best_obj))
+        double crms = (wsum > 1e-9) ? sqrt(wsq / wsum) : 99.0;
+        if (isfinite(x) && isfinite(y) && isfinite(crms) && (!have_best || obj < best_obj))
         {
-            have_best = true;
-            best_x    = x;
-            best_y    = y;
-            best_rms  = rms;
-            best_obj  = obj;
+            have_best    = true;
+            best_x       = x;
+            best_y       = y;
+            best_rms     = crms;
+            best_obj     = obj;
+            best_h00     = fh00;
+            best_h01     = fh01;
+            best_h11     = fh11;
+            best_inliers = inliers;
         }
     }
 
-    if (!have_best || best_rms > 0.75)
+    if (!have_best || best_inliers < 3U || best_rms > 0.85)
     {
         return false;
     }
+
+    double excess    = (best_rms > 0.15) ? (best_rms - 0.15) : 0.0;
+    double sigma_fit = clamp_d(0.28 + 0.70 * excess, 0.28, 1.25);
+    compute_geom_cov_2d(best_h00, best_h01, best_h11, sigma_fit, out_cov_xx, out_cov_xy, out_cov_yy);
+
     *out_x   = best_x;
     *out_y   = best_y;
     *out_rms = best_rms;
+    if (out_rounds != NULL)     *out_rounds     = n_rounds;
+    if (out_anchors != NULL)    *out_anchors    = n_anchors;
+    if (out_inliers != NULL)    *out_inliers    = best_inliers;
+    if (out_used_pairs != NULL) *out_used_pairs = n_sel;
+    if (out_mean_rssi != NULL)  *out_mean_rssi  = sum_rssi / (double)n_sel;
+    if (out_dom_rr != NULL)     *out_dom_rr     = best_rr;
     return true;
 }
 
@@ -1892,138 +2170,134 @@ bool dltdoa_solve_tdoa_2d(const dltdoa_meas_t *meas, uint8_t count,
                             init_x, init_y, false,
                             init_x, init_y, false,
                             NULL,
-                            out_x, out_y, out_rms, NULL);
+                            out_x, out_y, out_rms, NULL,
+                            NULL, NULL, NULL);
 }
 
 /* =========================================================================
- * IMU-Assisted Adaptive 2D Constant-Velocity Kalman Filter (ZUPT + RMS R)
- * Ported 1:1 from iPhone DLTDOASolver.swift AdaptiveKalmanPositionFilter
+ * Lightweight Coupled 2D Constant-Velocity EKF [x, y, vx, vy] + 2x2 GDOP R_geom
+ * Ported 1:1 from iPhone DLTDOASolver.swift & Android DltdoaSolver.kt:
+ * - Instant response on walking/fast walking (zero 3-frame holdoff, zero harsh ZUPT x125 lock).
+ * - Anisotropic 2x2 R_geom damps weak cross-aisle GDOP yanks while leaving walking axis unthrottled.
  * ========================================================================= */
 
 typedef struct
 {
-    double pos;
-    double vel;
-    double p00;
-    double p01;
-    double p11;
-} dltdoa_kalman_axis_t;
-
-typedef struct
-{
-    dltdoa_kalman_axis_t ax;
-    dltdoa_kalman_axis_t ay;
-    bool                 initialized;
-    double               raw_hist_x[3];
-    double               raw_hist_y[3];
-    uint8_t              raw_hist_cnt;
-    uint8_t              walk_hold;
+    double  st_x;
+    double  st_y;
+    double  st_vx;
+    double  st_vy;
+    double  p[16];
+    bool    initialized;
+    double  raw_hist_x[3];
+    double  raw_hist_y[3];
+    uint8_t raw_hist_cnt;
+    uint8_t walk_hold;
 } dltdoa_kalman_2d_t;
-
-static void kalman_axis_init(dltdoa_kalman_axis_t *a, double pos)
-{
-    a->pos = pos;
-    a->vel = 0.0;
-    a->p00 = 0.25;
-    a->p01 = 0.0;
-    a->p11 = 0.25;
-}
-
-static void kalman_axis_predict(dltdoa_kalman_axis_t *a, double dt,
-                                double sigma_accel, double sigma_pos,
-                                double vel_damping, double min_p00)
-{
-    a->pos += a->vel * dt;
-    a->vel *= vel_damping;
-
-    double dt2   = dt * dt;
-    double dt3   = dt2 * dt;
-    double dt4   = dt2 * dt2;
-    double q     = sigma_accel * sigma_accel;
-    double q_pos = (sigma_pos * sigma_pos) * dt;
-
-    double n00 = a->p00 + 2.0 * dt * a->p01 + dt2 * a->p11 + q * (dt4 * 0.25) + q_pos;
-    double n01 = vel_damping * (a->p01 + dt * a->p11) + q * (dt3 * 0.5);
-    double n11 = (vel_damping * vel_damping) * a->p11 + q * dt2;
-
-    a->p00 = (n00 > min_p00) ? n00 : min_p00;
-    a->p01 = n01;
-    a->p11 = (n11 > 1e-5) ? n11 : 1e-5;
-}
-
-static void kalman_axis_update(dltdoa_kalman_axis_t *a, double z, double r_var, double max_speed)
-{
-    double s = a->p00 + r_var;
-    if (s < 1e-6)
-    {
-        s = 1e-6;
-    }
-    double k0    = a->p00 / s;
-    double k1    = a->p01 / s;
-    double innov = z - a->pos;
-
-    a->pos += k0 * innov;
-    double v = a->vel + k1 * innov;
-    if (v > max_speed)
-    {
-        v = max_speed;
-    }
-    else if (v < -max_speed)
-    {
-        v = -max_speed;
-    }
-    a->vel = v;
-
-    double one_minus_k0 = 1.0 - k0;
-    if (one_minus_k0 < 1e-6)
-    {
-        one_minus_k0 = 1e-6;
-    }
-    double new_p00 = one_minus_k0 * a->p00;
-    double new_p01 = one_minus_k0 * a->p01;
-    double new_p11 = a->p11 - k1 * a->p01;
-
-    a->p00 = new_p00;
-    a->p01 = new_p01;
-    a->p11 = (new_p11 > 1e-6) ? new_p11 : 1e-6;
-}
 
 static void kalman_2d_reset(dltdoa_kalman_2d_t *kf)
 {
     memset(kf, 0, sizeof(*kf));
 }
 
+static void kalman_2d_init(dltdoa_kalman_2d_t *kf, double x, double y)
+{
+    memset(kf, 0, sizeof(*kf));
+    kf->st_x  = x;
+    kf->st_y  = y;
+    kf->p[0]  = 0.20;
+    kf->p[5]  = 0.20;
+    kf->p[10] = 0.35;
+    kf->p[15] = 0.35;
+    kf->initialized   = true;
+    kf->raw_hist_x[0] = x;
+    kf->raw_hist_y[0] = y;
+    kf->raw_hist_cnt  = 1U;
+}
+
+static void kalman_2d_predict_pos(const dltdoa_kalman_2d_t *kf, double dt_s, double *px, double *py)
+{
+    if (!kf->initialized)
+    {
+        *px = 0.0;
+        *py = 0.0;
+        return;
+    }
+    double dt = clamp_d(dt_s, 0.0, 1.5);
+    *px = kf->st_x + kf->st_vx * dt * 0.70;
+    *py = kf->st_y + kf->st_vy * dt * 0.70;
+}
+
+static void kalman_2d_predict(dltdoa_kalman_2d_t *kf, double dt,
+                              double sigma_accel, double sigma_pos,
+                              double vel_damping, double min_p00, double min_pv)
+{
+    kf->st_x  += kf->st_vx * dt;
+    kf->st_y  += kf->st_vy * dt;
+    kf->st_vx *= vel_damping;
+    kf->st_vy *= vel_damping;
+
+    double d = vel_damping;
+    double fp[16], next[16];
+    for (int c = 0; c < 4; c++)
+    {
+        fp[0 * 4 + c] = kf->p[0 * 4 + c] + dt * kf->p[2 * 4 + c];
+        fp[1 * 4 + c] = kf->p[1 * 4 + c] + dt * kf->p[3 * 4 + c];
+        fp[2 * 4 + c] = d * kf->p[2 * 4 + c];
+        fp[3 * 4 + c] = d * kf->p[3 * 4 + c];
+    }
+    for (int r = 0; r < 4; r++)
+    {
+        next[r * 4 + 0] = fp[r * 4 + 0] + dt * fp[r * 4 + 2];
+        next[r * 4 + 1] = fp[r * 4 + 1] + dt * fp[r * 4 + 3];
+        next[r * 4 + 2] = d * fp[r * 4 + 2];
+        next[r * 4 + 3] = d * fp[r * 4 + 3];
+    }
+
+    double dt2  = dt * dt;
+    double dt3  = dt2 * dt;
+    double dt4  = dt2 * dt2;
+    double q    = sigma_accel * sigma_accel;
+    double q_pp = q * (dt4 * 0.25) + (sigma_pos * sigma_pos) * dt;
+    double q_pv = q * (dt3 * 0.5);
+    double q_vv = q * dt2;
+
+    next[0] += q_pp; next[2] += q_pv; next[8]  += q_pv; next[10] += q_vv;
+    next[5] += q_pp; next[7] += q_pv; next[13] += q_pv; next[15] += q_vv;
+
+    for (int r = 0; r < 4; r++)
+    {
+        for (int c = r; c < 4; c++)
+        {
+            double sym = 0.5 * (next[r * 4 + c] + next[c * 4 + r]);
+            kf->p[r * 4 + c] = sym;
+            kf->p[c * 4 + r] = sym;
+        }
+    }
+    if (kf->p[0]  < min_p00) kf->p[0]  = min_p00;
+    if (kf->p[5]  < min_p00) kf->p[5]  = min_p00;
+    if (kf->p[10] < min_pv)  kf->p[10] = min_pv;
+    if (kf->p[15] < min_pv)  kf->p[15] = min_pv;
+}
+
 static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
                              double meas_x, double meas_y,
                              double rms_m, uint8_t anchor_count,
+                             uint8_t round_count,
+                             double cov_xx, double cov_xy, double cov_yy, bool has_cov,
                              double dt_s, bool is_stationary,
                              double *out_x, double *out_y)
 {
     if (!kf->initialized || dt_s > 2.5)
     {
-        kalman_axis_init(&kf->ax, meas_x);
-        kalman_axis_init(&kf->ay, meas_y);
-        kf->initialized   = true;
-        kf->raw_hist_x[0] = meas_x;
-        kf->raw_hist_y[0] = meas_y;
-        kf->raw_hist_cnt  = 1U;
-        kf->walk_hold     = 0U;
+        kalman_2d_init(kf, meas_x, meas_y);
         *out_x = meas_x;
         *out_y = meas_y;
         return;
     }
 
-    double dt = dt_s;
-    if (dt < 0.05)
-    {
-        dt = 0.05;
-    }
-    else if (dt > 1.0)
-    {
-        dt = 1.0;
-    }
+    double dt = clamp_d(dt_s, 0.05, 1.0);
 
-    /* Push raw point into 3-sample trajectory ring buffer */
     if (kf->raw_hist_cnt < 3U)
     {
         kf->raw_hist_x[kf->raw_hist_cnt] = meas_x;
@@ -2040,118 +2314,182 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
         kf->raw_hist_y[2] = meas_y;
     }
 
-    /* Trajectory-coherent walking detector (matched 1:1 with iOS & Android):
-     * Distinguishes real forward walking or settled relocation from erratic multipath bounces. */
-    double prev_x = kf->ax.pos;
-    double prev_y = kf->ay.pos;
-    if (kf->raw_hist_cnt == 3U)
+    /* Fast 2-sample coherent motion safety release (matched 1:1 with iOS & Android) */
+    double prev_x = kf->st_x;
+    double prev_y = kf->st_y;
+    bool is_multi_zone = (round_count >= 2U) || (anchor_count >= 5U);
+    bool detected_walk = false;
+    if (kf->raw_hist_cnt >= 2U)
     {
-        double step01   = hypot(kf->raw_hist_x[1] - kf->raw_hist_x[0], kf->raw_hist_y[1] - kf->raw_hist_y[0]);
-        double step12   = hypot(kf->raw_hist_x[2] - kf->raw_hist_x[1], kf->raw_hist_y[2] - kf->raw_hist_y[1]);
-        double net_span = hypot(kf->raw_hist_x[2] - kf->raw_hist_x[0], kf->raw_hist_y[2] - kf->raw_hist_y[0]);
-        double d1       = hypot(kf->raw_hist_x[1] - prev_x, kf->raw_hist_y[1] - prev_y);
-        double d2       = hypot(kf->raw_hist_x[2] - prev_x, kf->raw_hist_y[2] - prev_y);
-        bool prog_walk  = (step01 <= 1.55) && (step12 <= 1.55) &&
-                          (net_span >= 0.52) && (net_span >= 0.65 * (step01 + step12)) && (d2 >= 0.45);
-        bool settled    = (step01 <= 0.90) && (step12 <= 0.90) && (d1 >= 0.85) && (d2 >= 0.85);
-        if (prog_walk || settled)
+        uint8_t i_prev = (uint8_t)(kf->raw_hist_cnt - 2U);
+        uint8_t i_curr = (uint8_t)(kf->raw_hist_cnt - 1U);
+        double px0 = kf->raw_hist_x[i_prev], py0 = kf->raw_hist_y[i_prev];
+        double px1 = kf->raw_hist_x[i_curr], py1 = kf->raw_hist_y[i_curr];
+        double step  = hypot(px1 - px0, py1 - py0);
+        double dprev = hypot(px0 - prev_x, py0 - prev_y);
+        double dcurr = hypot(px1 - prev_x, py1 - prev_y);
+        double dot   = (px0 - prev_x) * (px1 - prev_x) + (py0 - prev_y) * (py1 - prev_y);
+        if (step <= 1.60 && dprev >= 0.28 && dcurr >= 0.38 && dot > 0.0)
         {
-            kf->walk_hold = 3U;
-        }
-        else if (kf->walk_hold > 0U)
-        {
-            kf->walk_hold--;
+            detected_walk = true;
         }
     }
-    bool is_coherent_walk = (kf->walk_hold > 0U);
-    bool eff_stat         = is_stationary && !is_coherent_walk;
-
-    /* 1. Calm, jitter-free process noise Q; opens smoothly only on coherent walking */
-    double sigma_a     = eff_stat ? 0.008 : 0.38;
-    double sigma_pos   = eff_stat ? 0.01  : 0.16;
-    double min_p00     = eff_stat ? 0.012 : 0.025;
-    double vel_damping = eff_stat ? 0.08  : 0.55;
-    double max_speed   = eff_stat ? 0.20  : 1.50;
-    double max_slew    = eff_stat ? 0.35  : 1.65;
-
-    kalman_axis_predict(&kf->ax, dt, sigma_a, sigma_pos, vel_damping, min_p00);
-    kalman_axis_predict(&kf->ay, dt, sigma_a, sigma_pos, vel_damping, min_p00);
-
-    if (is_coherent_walk)
+    if (detected_walk)
     {
-        if (kf->ax.p00 < 0.16) kf->ax.p00 = 0.16;
-        if (kf->ay.p00 < 0.16) kf->ay.p00 = 0.16;
-        max_slew = 2.45;
+        kf->walk_hold = 2U;
+    }
+    else if (kf->walk_hold > 0U)
+    {
+        kf->walk_hold--;
+    }
+    bool is_coherent_walk  = (kf->walk_hold > 0U);
+    bool eff_stat          = is_stationary && !is_coherent_walk;
+    bool rescued_from_zupt = is_stationary && is_coherent_walk;
+
+    /* Calibrated smooth CV-EKF matching iOS/Android SMOOTH mode: calm tracking + responsive velocity */
+    double sigma_a     = eff_stat ? 0.035 : (is_multi_zone ? 0.72  : 0.55);
+    double sigma_pos   = eff_stat ? 0.020 : (is_multi_zone ? 0.13  : 0.10);
+    double min_p00     = eff_stat ? 0.016 : (is_multi_zone ? 0.016 : 0.012);
+    double min_pv      = eff_stat ? 0.04  : (is_multi_zone ? 0.09  : 0.07);
+    double vel_damping = eff_stat ? 0.15  : 0.72;
+    double max_speed   = eff_stat ? 0.55  : 2.20;
+    double max_slew    = eff_stat ? 1.30  : 1.90;
+
+    kalman_2d_predict(kf, dt, sigma_a, sigma_pos, vel_damping, min_p00, min_pv);
+
+    if (rescued_from_zupt)
+    {
+        if (kf->p[0] < 0.065) kf->p[0] = 0.065;
+        if (kf->p[5] < 0.065) kf->p[5] = 0.065;
+        if (max_slew < 2.20)  max_slew = 2.20;
     }
 
-    /* 2. Strong jitter & spike suppression on 1-2 frame jumps; unpenalized catch-up on coherent walk */
-    double sigma_base = (anchor_count >= 4U) ? 0.38 : 0.68;
+    double floor_sig  = is_multi_zone ? 0.34 : ((anchor_count >= 4U) ? 0.42 : 0.58);
     double excess_rms = (anchor_count >= 4U)
-                            ? ((rms_m > 0.25) ? (rms_m - 0.25) : 0.0)
+                            ? ((rms_m > 0.22) ? (rms_m - 0.22) : 0.0)
                             : ((rms_m > 0.08) ? (rms_m - 0.08) : 0.0);
-    double sigma_meas = sigma_base + 0.85 * excess_rms;
-    if (sigma_meas < sigma_base)
-    {
-        sigma_meas = sigma_base;
-    }
-    else if (sigma_meas > 1.8)
-    {
-        sigma_meas = 1.8;
-    }
-    double r_base = sigma_meas * sigma_meas * (eff_stat ? 5.0 : 1.0);
+    double extra_sig  = clamp_d(floor_sig + 0.70 * excess_rms, floor_sig, 1.50);
+    double floor_var  = extra_sig * extra_sig;
+    double stat_mult  = eff_stat ? 3.8 : 1.0;
 
-    double dx        = meas_x - kf->ax.pos;
-    double dy        = meas_y - kf->ay.pos;
-    double jump_dist = hypot(dx, dy);
-    double sx        = kf->ax.p00 + r_base;
-    double sy        = kf->ay.p00 + r_base;
-    double nis_2d    = (dx * dx) / ((sx > 1e-6) ? sx : 1e-6)
-                     + (dy * dy) / ((sy > 1e-6) ? sy : 1e-6);
-
-    double r_eff;
-    if (is_coherent_walk)
+    double r_xx, r_xy, r_yy;
+    if (has_cov && isfinite(cov_xx) && isfinite(cov_xy) && isfinite(cov_yy) && cov_xx > 0.0 && cov_yy > 0.0)
     {
-        r_eff = r_base;
-    }
-    else if (eff_stat && jump_dist > 0.95)
-    {
-        r_eff = r_base * 25.0;
-    }
-    else if (nis_2d > 9.0)
-    {
-        r_eff = r_base * 8.5;
+        r_xx = ((cov_xx + floor_var < 4.0) ? (cov_xx + floor_var) : 4.0) * stat_mult;
+        r_yy = ((cov_yy + floor_var < 4.0) ? (cov_yy + floor_var) : 4.0) * stat_mult;
+        double max_o = 0.92 * sqrt(r_xx * r_yy);
+        r_xy = clamp_d(cov_xy * stat_mult, -max_o, max_o);
     }
     else
     {
-        r_eff = r_base;
+        r_xx = floor_var * stat_mult;
+        r_xy = 0.0;
+        r_yy = floor_var * stat_mult;
     }
 
-    kalman_axis_update(&kf->ax, meas_x, r_eff, max_speed);
-    kalman_axis_update(&kf->ay, meas_y, r_eff, max_speed);
+    double yx        = meas_x - kf->st_x;
+    double yy        = meas_y - kf->st_y;
+    double jump_dist = hypot(yx, yy);
 
-    /* Slew-rate limit + stationary deadband */
-    double step_x    = kf->ax.pos - prev_x;
-    double step_y    = kf->ay.pos - prev_y;
+    double s00b = kf->p[0] + r_xx;
+    double s01b = kf->p[1] + r_xy;
+    double s11b = kf->p[5] + r_yy;
+    double detb = s00b * s11b - s01b * s01b;
+    if (detb < 1e-9) detb = 1e-9;
+    double nis_2d = (s11b * yx * yx - 2.0 * s01b * yx * yy + s00b * yy * yy) / detb;
+
+    const double nis_gate = 3.5;
+    double r_scale = 1.0;
+    if (eff_stat && !is_multi_zone && jump_dist > 0.85)
+    {
+        r_scale = 6.0;
+    }
+    else if (!rescued_from_zupt && nis_2d > nis_gate)
+    {
+        r_scale = (nis_2d / nis_gate) * 2.0;
+        if (r_scale > 16.0) r_scale = 16.0;
+    }
+    r_xx *= r_scale;
+    r_xy *= r_scale;
+    r_yy *= r_scale;
+
+    double s00 = kf->p[0] + r_xx;
+    double s01 = kf->p[1] + r_xy;
+    double s11 = kf->p[5] + r_yy;
+    double det = s00 * s11 - s01 * s01;
+    if (det > 1e-9)
+    {
+        double inv00 =  s11 / det;
+        double inv01 = -s01 / det;
+        double inv11 =  s00 / det;
+
+        double k[8];
+        k[0] = kf->p[0]  * inv00 + kf->p[1]  * inv01; k[1] = kf->p[0]  * inv01 + kf->p[1]  * inv11;
+        k[2] = kf->p[4]  * inv00 + kf->p[5]  * inv01; k[3] = kf->p[4]  * inv01 + kf->p[5]  * inv11;
+        k[4] = kf->p[8]  * inv00 + kf->p[9]  * inv01; k[5] = kf->p[8]  * inv01 + kf->p[9]  * inv11;
+        k[6] = kf->p[12] * inv00 + kf->p[13] * inv01; k[7] = kf->p[12] * inv01 + kf->p[13] * inv11;
+
+        kf->st_x  += k[0] * yx + k[1] * yy;
+        kf->st_y  += k[2] * yx + k[3] * yy;
+        kf->st_vx += k[4] * yx + k[5] * yy;
+        kf->st_vy += k[6] * yx + k[7] * yy;
+
+        double spd = hypot(kf->st_vx, kf->st_vy);
+        if (spd > max_speed && spd > 1e-6)
+        {
+            double sc = max_speed / spd;
+            kf->st_vx *= sc;
+            kf->st_vy *= sc;
+        }
+
+        double p_old[16];
+        memcpy(p_old, kf->p, sizeof(p_old));
+        for (int r = 0; r < 4; r++)
+        {
+            double kr0 = k[r * 2 + 0];
+            double kr1 = k[r * 2 + 1];
+            for (int c = 0; c < 4; c++)
+            {
+                kf->p[r * 4 + c] = p_old[r * 4 + c] - kr0 * p_old[0 * 4 + c] - kr1 * p_old[1 * 4 + c];
+            }
+        }
+        for (int r = 0; r < 4; r++)
+        {
+            for (int c = r; c < 4; c++)
+            {
+                double sym = 0.5 * (kf->p[r * 4 + c] + kf->p[c * 4 + r]);
+                kf->p[r * 4 + c] = sym;
+                kf->p[c * 4 + r] = sym;
+            }
+        }
+        if (kf->p[0]  < 1e-5) kf->p[0]  = 1e-5;
+        if (kf->p[5]  < 1e-5) kf->p[5]  = 1e-5;
+        if (kf->p[10] < 1e-5) kf->p[10] = 1e-5;
+        if (kf->p[15] < 1e-5) kf->p[15] = 1e-5;
+    }
+
+    double step_x    = kf->st_x - prev_x;
+    double step_y    = kf->st_y - prev_y;
     double step_dist = hypot(step_x, step_y);
     double max_step  = max_slew * dt;
-    if (eff_stat && step_dist < 0.04)
+    if (eff_stat && step_dist < 0.025)
     {
-        kf->ax.pos = prev_x;
-        kf->ay.pos = prev_y;
-        kf->ax.vel = 0.0;
-        kf->ay.vel = 0.0;
+        kf->st_x  = prev_x;
+        kf->st_y  = prev_y;
+        kf->st_vx = 0.0;
+        kf->st_vy = 0.0;
     }
     else if (step_dist > max_step && step_dist > 1e-6)
     {
-        double sc  = max_step / step_dist;
-        kf->ax.pos = prev_x + step_x * sc;
-        kf->ay.pos = prev_y + step_y * sc;
-        kf->ax.vel = (step_x * sc) / dt;
-        kf->ay.vel = (step_y * sc) / dt;
+        double sc = max_step / step_dist;
+        kf->st_x  = prev_x + step_x * sc;
+        kf->st_y  = prev_y + step_y * sc;
+        kf->st_vx = (step_x * sc) / dt;
+        kf->st_vy = (step_y * sc) / dt;
     }
 
-    *out_x = kf->ax.pos;
-    *out_y = kf->ay.pos;
+    *out_x = kf->st_x;
+    *out_y = kf->st_y;
 }
 
 /* =========================================================================
@@ -2258,6 +2596,29 @@ static bool dltdoa_imu_poll_stationary(void)
     return ((now - s_last_motion_tick) >= pdMS_TO_TICKS(DLTDOA_IMU_ZUPT_HOLD_MS));
 }
 
+static void anchor_cache_recompute_bounds(void)
+{
+    double min_x = 1e9, max_x = -1e9, min_y = 1e9, max_y = -1e9;
+    uint8_t cnt = 0U;
+    for (uint8_t i = 0; i < DLTDOA_MAX_ANCHORS; i++)
+    {
+        if (!s_anchor_cache[i].known) continue;
+        if (s_anchor_cache[i].x_m < min_x) min_x = s_anchor_cache[i].x_m;
+        if (s_anchor_cache[i].x_m > max_x) max_x = s_anchor_cache[i].x_m;
+        if (s_anchor_cache[i].y_m < min_y) min_y = s_anchor_cache[i].y_m;
+        if (s_anchor_cache[i].y_m > max_y) max_y = s_anchor_cache[i].y_m;
+        cnt++;
+    }
+    if (cnt >= 2U)
+    {
+        s_dyn_min_x      = min_x - 2.0;
+        s_dyn_max_x      = max_x + 2.0;
+        s_dyn_min_y      = min_y - 2.0;
+        s_dyn_max_y      = max_y + 2.0;
+        s_has_dyn_bounds = true;
+    }
+}
+
 static void anchor_cache_update(uint16_t mac, int32_t x_mm, int32_t y_mm, int32_t z_mm)
 {
     int free_idx = -1;
@@ -2268,6 +2629,7 @@ static void anchor_cache_update(uint16_t mac, int32_t x_mm, int32_t y_mm, int32_
             s_anchor_cache[i].x_m = (double)x_mm * 0.001;
             s_anchor_cache[i].y_m = (double)y_mm * 0.001;
             s_anchor_cache[i].z_m = (double)z_mm * 0.001;
+            anchor_cache_recompute_bounds();
             return;
         }
         if (!s_anchor_cache[i].known && free_idx < 0)
@@ -2282,6 +2644,7 @@ static void anchor_cache_update(uint16_t mac, int32_t x_mm, int32_t y_mm, int32_
         s_anchor_cache[free_idx].x_m   = (double)x_mm * 0.001;
         s_anchor_cache[free_idx].y_m   = (double)y_mm * 0.001;
         s_anchor_cache[free_idx].z_m   = (double)z_mm * 0.001;
+        anchor_cache_recompute_bounds();
         DLTDOA_LOG("[DLTDOA] ANCHOR 0x%04X loc=(%ld,%ld,%ld)mm\r\n",
                    mac, (long)x_mm, (long)y_mm, (long)z_mm);
     }
@@ -2550,29 +2913,24 @@ typedef struct
     double   x_m;
     double   y_m;
     double   rms_m;
+    double   cov_xx;
+    double   cov_xy;
+    double   cov_yy;
+    bool     has_cov;
     double   mean_rssi_dbm;
     double   outside_dist_m;
     bool     wall_clamped;
+    bool     is_multi_zone;
+    uint8_t  round_count;
+    uint8_t  inlier_count;
+    uint8_t  pair_count;
     uint8_t  anchor_count;
     uint16_t block_idx;
     uint8_t  round_idx;
     bool     has_final;
 } dltdoa_cand_fix_t;
 
-#define DLTDOA_MAX_ZONE_SLOTS  4U
-#define DLTDOA_MAX_PAIR_FILTS  24U
-
-typedef struct
-{
-    bool       used;
-    uint16_t   ref_mac;
-    uint16_t   obs_mac;
-    double     win[3];
-    uint8_t    win_cnt;
-    double     ema;
-    bool       has_ema;
-    TickType_t last_tick;
-} dltdoa_pair_filt_entry_t;
+#define DLTDOA_MAX_ZONE_SLOTS  8U
 
 static dltdoa_cand_fix_t         s_block_best;
 static dltdoa_cand_fix_t         s_blk_cands[DLTDOA_MAX_ZONE_SLOTS];
@@ -2583,7 +2941,6 @@ static uint8_t                   s_cfo_rej_cnt      = 0U;
 static double                    s_cfo_win[5];
 static uint8_t                   s_cfo_win_cnt      = 0U;
 static uint8_t                   s_cfo_win_idx      = 0U;
-static dltdoa_pair_filt_entry_t  s_pair_filts[DLTDOA_MAX_PAIR_FILTS];
 static dltdoa_pair_eq_t          s_blk_pairs[DLTDOA_MAX_BLK_PAIRS];
 static uint8_t                   s_blk_pair_cnt     = 0U;
 static uint8_t                   s_blk_round_mask   = 0U;
@@ -2598,111 +2955,6 @@ static bool                      s_blk_any_final    = false;
 static double                    s_blk_rssi_prior_x = 0.0;
 static double                    s_blk_rssi_prior_y = 0.0;
 static bool                      s_blk_has_rssi_pr  = false;
-
-static void tdoa_pair_filter_reset(void)
-{
-    memset(s_pair_filts, 0, sizeof(s_pair_filts));
-}
-
-static double tdoa_pair_filter_apply(uint16_t ref_mac, uint16_t obs_mac,
-                                     double raw_dd_m, double baseline_m)
-{
-    double max_phys = (baseline_m > 0.25) ? baseline_m : 0.25;
-    double limit    = (max_phys * 0.98 > 0.20) ? (max_phys * 0.98) : 0.20;
-    double clamped  = clamp_d(raw_dd_m, -limit, limit);
-
-    TickType_t now = xTaskGetTickCount();
-    int slot = -1;
-    int oldest_slot = 0;
-    TickType_t oldest_age = 0;
-
-    for (uint8_t i = 0; i < DLTDOA_MAX_PAIR_FILTS; i++)
-    {
-        if (s_pair_filts[i].used &&
-            s_pair_filts[i].ref_mac == ref_mac &&
-            s_pair_filts[i].obs_mac == obs_mac)
-        {
-            slot = (int)i;
-            break;
-        }
-        if (!s_pair_filts[i].used)
-        {
-            if (slot < 0) slot = -(int)i - 1;
-        }
-        else
-        {
-            TickType_t age = now - s_pair_filts[i].last_tick;
-            if (age >= oldest_age)
-            {
-                oldest_age  = age;
-                oldest_slot = (int)i;
-            }
-        }
-    }
-
-    dltdoa_pair_filt_entry_t *e;
-    if (slot >= 0)
-    {
-        e = &s_pair_filts[slot];
-        if ((now - e->last_tick) > pdMS_TO_TICKS(2000U))
-        {
-            e->win_cnt = 0U;
-            e->has_ema = false;
-        }
-    }
-    else
-    {
-        int alloc = (slot < 0) ? (-slot - 1) : oldest_slot;
-        e = &s_pair_filts[alloc];
-        memset(e, 0, sizeof(*e));
-        e->used    = true;
-        e->ref_mac = ref_mac;
-        e->obs_mac = obs_mac;
-    }
-
-    /* Do not let severe physical triangle-inequality spikes enter the 3-sample median window */
-    if (fabs(raw_dd_m) > (max_phys * 1.03 + 0.35))
-    {
-        return e->has_ema ? (0.80 * e->ema + 0.20 * clamped) : clamped;
-    }
-
-    e->last_tick = now;
-    if (e->win_cnt < 3U)
-    {
-        e->win[e->win_cnt++] = clamped;
-    }
-    else
-    {
-        e->win[0] = e->win[1];
-        e->win[1] = e->win[2];
-        e->win[2] = clamped;
-    }
-
-    double med = e->win[0];
-    if (e->win_cnt == 2U)
-    {
-        med = 0.5 * (e->win[0] + e->win[1]);
-    }
-    else if (e->win_cnt == 3U)
-    {
-        double a = e->win[0], b = e->win[1], c = e->win[2];
-        if (a > b) { double t = a; a = b; b = t; }
-        if (b > c) { double t = b; b = c; c = t; }
-        if (a > b) { double t = a; a = b; b = t; }
-        med = b;
-    }
-
-    if (e->has_ema)
-    {
-        e->ema = e->ema + 0.50 * (med - e->ema);
-    }
-    else
-    {
-        e->ema     = med;
-        e->has_ema = true;
-    }
-    return e->ema;
-}
 
 static double cfo_window_median(void)
 {
@@ -2866,26 +3118,31 @@ static void round_evaluate_candidate(void)
             double raw_dd = (((double)drx * s_cfo_scale) - (double)dtx) * DLTDOA_METERS_PER_TICK;
             if (fabs(raw_dd) > (base * 1.04 + 0.45)) continue;
 
-            double lim = base * 0.98;
+            double lim = base * 0.99;
             if (lim < 0.20) lim = 0.20;
             if (raw_dd > lim)       raw_dd = lim;
             else if (raw_dd < -lim) raw_dd = -lim;
 
-            dltdoa_pair_eq_t *eq = &s_blk_pairs[s_blk_pair_cnt++];
-            eq->ref_x     = ref->x_m;
-            eq->ref_y     = ref->y_m;
-            eq->ref_z     = ref->z_m;
-            eq->obs_x     = s_round.meas[i].x_m;
-            eq->obs_y     = s_round.meas[i].y_m;
-            eq->obs_z     = s_round.meas[i].z_m;
-            eq->dd_m      = raw_dd;
-            eq->ref_mac   = ref->mac;
-            eq->obs_mac   = s_round.meas[i].mac;
-            eq->round_idx = s_round.round_idx;
+            double ref_r = meas_eff_rssi(ref, -85.0);
+            double obs_r = meas_eff_rssi(&s_round.meas[i], -86.0);
+            double eff_r = (obs_r < ref_r) ? obs_r : ref_r;
+            if (eff_r < -95.0) continue;
 
-            blk_add_uniq_anchor(ref->mac, ref->x_m, ref->y_m, meas_eff_rssi(ref, -85.0));
-            blk_add_uniq_anchor(s_round.meas[i].mac, s_round.meas[i].x_m, s_round.meas[i].y_m,
-                                meas_eff_rssi(&s_round.meas[i], -85.0));
+            dltdoa_pair_eq_t *eq = &s_blk_pairs[s_blk_pair_cnt++];
+            eq->ref_x        = ref->x_m;
+            eq->ref_y        = ref->y_m;
+            eq->ref_z        = ref->z_m;
+            eq->obs_x        = s_round.meas[i].x_m;
+            eq->obs_y        = s_round.meas[i].y_m;
+            eq->obs_z        = s_round.meas[i].z_m;
+            eq->dd_m         = raw_dd;
+            eq->eff_rssi_dbm = eff_r;
+            eq->ref_mac      = ref->mac;
+            eq->obs_mac      = s_round.meas[i].mac;
+            eq->round_idx    = s_round.round_idx;
+
+            blk_add_uniq_anchor(ref->mac, ref->x_m, ref->y_m, ref_r);
+            blk_add_uniq_anchor(s_round.meas[i].mac, s_round.meas[i].x_m, s_round.meas[i].y_m, obs_r);
             added_in_rr++;
         }
         if (added_in_rr > 0U && s_round.round_idx < 8U)
@@ -2925,17 +3182,22 @@ static void round_evaluate_candidate(void)
         DLTDOA_LOG("\r\n");
     }
 
-    /* Use block-wide RSSI-weighted anchor centroid + Kalman state (matched 1:1 with iOS/Android) */
-    double guess_x = s_kalman.initialized ? s_kalman.ax.pos : 0.0;
-    double guess_y = s_kalman.initialized ? s_kalman.ay.pos : 0.0;
+    /* Velocity-projected warm start from coupled 2D EKF */
+    double guess_x = 0.0, guess_y = 0.0;
+    if (s_kalman.initialized)
+    {
+        double dt_pred = (double)(xTaskGetTickCount() - s_last_fix_tick) * (double)portTICK_PERIOD_MS * 0.001;
+        kalman_2d_predict_pos(&s_kalman, dt_pred, &guess_x, &guess_y);
+    }
 
     double x_m = 0.0, y_m = 0.0, rms_m = 0.0;
+    double cxx = 0.0, cxy = 0.0, cyy = 0.0;
     uint8_t used_anc = s_round.count;
     if (solve_tdoa_2d_ex(s_round.meas, s_round.count, s_cfo_scale, DLTDOA_TAG_Z_M,
                          s_blk_rssi_prior_x, s_blk_rssi_prior_y, s_blk_has_rssi_pr,
                          guess_x, guess_y, s_kalman.initialized,
-                         tdoa_pair_filter_apply,
-                         &x_m, &y_m, &rms_m, &used_anc))
+                         NULL, /* Zero Median-3/EMA pre-filter lag */
+                         &x_m, &y_m, &rms_m, &used_anc, &cxx, &cxy, &cyy))
     {
         double mean_rssi = round_compute_mean_rssi_dbm();
         double out_d     = anc_outside_box(s_round.meas, s_round.count, x_m, y_m);
@@ -2947,14 +3209,22 @@ static void round_evaluate_candidate(void)
         dst->x_m            = x_m;
         dst->y_m            = y_m;
         dst->rms_m          = rms_m;
+        dst->cov_xx         = cxx;
+        dst->cov_xy         = cxy;
+        dst->cov_yy         = cyy;
+        dst->has_cov        = true;
         dst->mean_rssi_dbm  = mean_rssi;
         dst->outside_dist_m = out_d;
         dst->wall_clamped   = w_clamp;
+        dst->is_multi_zone  = false;
+        dst->round_count    = 1U;
+        dst->inlier_count   = (used_anc > 0U) ? (uint8_t)(used_anc - 1U) : 0U;
+        dst->pair_count     = (s_round.count > 0U) ? (uint8_t)(s_round.count - 1U) : 0U;
         dst->anchor_count   = used_anc;
         dst->block_idx      = s_round.block_idx;
         dst->round_idx      = s_round.round_idx;
         dst->has_final      = s_round.has_final;
-        s_block_best.valid  = true; /* Signals at least 1 single-Zone candidate exists */
+        s_block_best.valid  = true;
     }
 }
 
@@ -2962,105 +3232,121 @@ static void round_finish_and_solve(void)
 {
     round_evaluate_candidate();
 
-    /* Select winning single-Zone candidate via dB quality score + Zone handoff hysteresis
-     * (matched 1:1 with iOS DLTDOAManager.swift flushPendingBlock & Android) */
-    int top_slot = -1;
-    double top_score = -1e9;
-    for (uint8_t r = 0; r < DLTDOA_MAX_ZONE_SLOTS; r++)
+    TickType_t now_tick = xTaskGetTickCount();
+    double dt_s = s_kalman.initialized
+                      ? ((double)(now_tick - s_last_fix_tick) * (double)portTICK_PERIOD_MS * 0.001)
+                      : 0.25;
+
+    double pred_x = 0.0, pred_y = 0.0;
+    if (s_kalman.initialized)
     {
-        if (!s_blk_cands[r].valid) continue;
-        double sc = zone_cand_score_db(&s_blk_cands[r]);
-        if (top_slot < 0 || sc > top_score)
-        {
-            top_slot  = (int)r;
-            top_score = sc;
-        }
+        kalman_2d_predict_pos(&s_kalman, dt_s, &pred_x, &pred_y);
     }
 
-    if (top_slot >= 0)
-    {
-        const dltdoa_cand_fix_t *top = &s_blk_cands[top_slot];
-        const dltdoa_cand_fix_t *chosen = top;
-
-        if (s_locked_zone_rr < DLTDOA_MAX_ZONE_SLOTS &&
-            top->round_idx != s_locked_zone_rr &&
-            s_blk_cands[s_locked_zone_rr].valid)
-        {
-            const dltdoa_cand_fix_t *locked_c = &s_blk_cands[s_locked_zone_rr];
-            double lead = top_score - zone_cand_score_db(locked_c);
-            if (s_zone_chal_rr == top->round_idx)
-            {
-                s_zone_chal_streak++;
-            }
-            else
-            {
-                s_zone_chal_rr     = top->round_idx;
-                s_zone_chal_streak = 1U;
-            }
-            uint8_t req_streak = (lead >= 4.5) ? 2U : 3U;
-            if (lead >= 9.0 || s_zone_chal_streak >= req_streak)
-            {
-                chosen             = top;
-                s_locked_zone_rr   = top->round_idx;
-                s_zone_chal_rr     = 0xFFU;
-                s_zone_chal_streak = 0U;
-            }
-            else
-            {
-                chosen = locked_c;
-            }
-        }
-        else
-        {
-            s_locked_zone_rr   = top->round_idx;
-            s_zone_chal_rr     = 0xFFU;
-            s_zone_chal_streak = 0U;
-        }
-
-        s_block_best = *chosen;
-    }
-    else
-    {
-        s_block_best.valid = false;
-    }
-
-    /* Use Multi-Round Block Fusion strictly as fallback when NO single Zone solved >= 3 anchors
-     * so anchor subsets never ping-pong between single-Zone and multi-Round fixes! */
+    /* PRIMARY PATH: Always-On N-Zone Joint Cauchy-IRLS Fusion (zero pre-filter lag, zero zone-lock hysteresis) */
+    bool multi_zone_ok = false;
     uint8_t n_rounds_mask = 0U;
-    for (uint8_t b = 0; b < 8U; b++)
+    for (uint8_t b = 0U; b < 8U; b++)
     {
         if (s_blk_round_mask & (1U << b)) n_rounds_mask++;
     }
-    if (!s_block_best.valid && n_rounds_mask >= 2U && s_blk_pair_cnt >= 3U && s_blk_uniq_cnt >= 4U)
+    if (n_rounds_mask >= 2U && s_blk_pair_cnt >= 3U && s_blk_uniq_cnt >= 4U)
     {
-        double ucx = 0.0, ucy = 0.0;
-        for (uint8_t i = 0; i < s_blk_uniq_cnt; i++)
-        {
-            ucx += s_blk_uniq_x[i];
-            ucy += s_blk_uniq_y[i];
-        }
-        ucx /= (double)s_blk_uniq_cnt;
-        ucy /= (double)s_blk_uniq_cnt;
-
-        double ref_x = s_blk_has_rssi_pr ? s_blk_rssi_prior_x : ucx;
-        double ref_y = s_blk_has_rssi_pr ? s_blk_rssi_prior_y : ucy;
-        double pr_x  = s_kalman.initialized ? (0.35 * s_kalman.ax.pos + 0.65 * ref_x) : ref_x;
-        double pr_y  = s_kalman.initialized ? (0.35 * s_kalman.ay.pos + 0.65 * ref_y) : ref_y;
         double jx = 0.0, jy = 0.0, jrms = 0.0;
+        double jcxx = 0.0, jcxy = 0.0, jcyy = 0.0, jrssi = -85.0;
+        uint8_t jr_cnt = 0U, ja_cnt = 0U, jinl = 0U, jpairs = 0U, jdom_rr = s_blk_dom_rr;
         if (solve_tdoa_multi_round_2d(s_blk_pairs, s_blk_pair_cnt, DLTDOA_TAG_Z_M,
-                                      ref_x, ref_y, pr_x, pr_y, &jx, &jy, &jrms))
+                                      s_blk_rssi_prior_x, s_blk_rssi_prior_y, s_blk_has_rssi_pr,
+                                      pred_x, pred_y, s_kalman.initialized,
+                                      &jx, &jy, &jrms, &jcxx, &jcxy, &jcyy,
+                                      &jr_cnt, &ja_cnt, &jinl, &jpairs, &jrssi, &jdom_rr))
         {
             s_block_best.valid          = true;
             s_block_best.x_m            = jx;
             s_block_best.y_m            = jy;
             s_block_best.rms_m          = jrms;
-            s_block_best.mean_rssi_dbm  = -85.0;
+            s_block_best.cov_xx         = jcxx;
+            s_block_best.cov_xy         = jcxy;
+            s_block_best.cov_yy         = jcyy;
+            s_block_best.has_cov        = true;
+            s_block_best.mean_rssi_dbm  = jrssi;
             s_block_best.outside_dist_m = 0.0;
             s_block_best.wall_clamped   = anc_is_wall_clamped(jx, jy);
-            s_block_best.anchor_count   = s_blk_uniq_cnt;
+            s_block_best.is_multi_zone  = true;
+            s_block_best.round_count    = jr_cnt;
+            s_block_best.inlier_count   = jinl;
+            s_block_best.pair_count     = jpairs;
+            s_block_best.anchor_count   = ja_cnt;
             s_block_best.block_idx      = s_blk_last_idx;
-            s_block_best.round_idx      = s_blk_dom_rr;
+            s_block_best.round_idx      = jdom_rr;
             s_block_best.has_final      = s_blk_any_final;
+            s_locked_zone_rr            = jdom_rr;
+            s_zone_chal_rr              = 0xFFU;
+            s_zone_chal_streak          = 0U;
+            multi_zone_ok               = true;
+        }
+    }
+
+    /* FALLBACK PATH: Single-Zone a0ee919 solver strictly when <2 rounds contribute */
+    if (!multi_zone_ok)
+    {
+        int top_slot = -1;
+        double top_score = -1e9;
+        for (uint8_t r = 0U; r < DLTDOA_MAX_ZONE_SLOTS; r++)
+        {
+            if (!s_blk_cands[r].valid) continue;
+            double sc = zone_cand_score_db(&s_blk_cands[r]);
+            if (top_slot < 0 || sc > top_score)
+            {
+                top_slot  = (int)r;
+                top_score = sc;
+            }
+        }
+
+        if (top_slot >= 0)
+        {
+            const dltdoa_cand_fix_t *top = &s_blk_cands[top_slot];
+            const dltdoa_cand_fix_t *chosen = top;
+
+            if (s_locked_zone_rr < DLTDOA_MAX_ZONE_SLOTS &&
+                top->round_idx != s_locked_zone_rr &&
+                s_blk_cands[s_locked_zone_rr].valid)
+            {
+                const dltdoa_cand_fix_t *locked_c = &s_blk_cands[s_locked_zone_rr];
+                double lead = top_score - zone_cand_score_db(locked_c);
+                if (s_zone_chal_rr == top->round_idx)
+                {
+                    s_zone_chal_streak++;
+                }
+                else
+                {
+                    s_zone_chal_rr     = top->round_idx;
+                    s_zone_chal_streak = 1U;
+                }
+                if (lead >= 5.0 || s_zone_chal_streak >= 2U)
+                {
+                    chosen             = top;
+                    s_locked_zone_rr   = top->round_idx;
+                    s_zone_chal_rr     = 0xFFU;
+                    s_zone_chal_streak = 0U;
+                }
+                else
+                {
+                    chosen = locked_c;
+                }
+            }
+            else
+            {
+                s_locked_zone_rr   = top->round_idx;
+                s_zone_chal_rr     = 0xFFU;
+                s_zone_chal_streak = 0U;
+            }
+
+            s_block_best = *chosen;
+        }
+        else
+        {
+            s_block_best.valid = false;
         }
     }
 
@@ -3069,10 +3355,6 @@ static void round_finish_and_solve(void)
         return;
     }
 
-    TickType_t now_tick = xTaskGetTickCount();
-    double dt_s = s_kalman.initialized
-                      ? ((double)(now_tick - s_last_fix_tick) * (double)portTICK_PERIOD_MS * 0.001)
-                      : 0.25;
     s_last_fix_tick = now_tick;
 
     bool is_stationary = dltdoa_imu_poll_stationary();
@@ -3080,6 +3362,8 @@ static void round_finish_and_solve(void)
     double filt_y = s_block_best.y_m;
     kalman_2d_update(&s_kalman, s_block_best.x_m, s_block_best.y_m,
                      s_block_best.rms_m, s_block_best.anchor_count,
+                     s_block_best.round_count,
+                     s_block_best.cov_xx, s_block_best.cov_xy, s_block_best.cov_yy, s_block_best.has_cov,
                      dt_s, is_stationary, &filt_x, &filt_y);
 
     s_last_fix.valid        = true;
@@ -3094,18 +3378,33 @@ static void round_finish_and_solve(void)
 
     int32_t x_cm    = (int32_t)lround(filt_x * 100.0);
     int32_t y_cm    = (int32_t)lround(filt_y * 100.0);
+    int32_t rx_cm   = (int32_t)lround(s_block_best.x_m * 100.0);
+    int32_t ry_cm   = (int32_t)lround(s_block_best.y_m * 100.0);
     int32_t rms_cm  = (int32_t)lround(s_block_best.rms_m * 100.0);
     int32_t rssi_i  = (int32_t)lround(s_block_best.mean_rssi_dbm);
     int32_t cfo_x10 = (int32_t)lround(s_last_fix.cfo_ppm * 10.0);
     const char *imu_str = !s_imu_available ? "OFF" : (is_stationary ? "ZUPT" : "MOVE");
 
-    DLTDOA_LOG("[DLTDOA] FIX #%lu blk=%u Z%u anc=%u fin=%u XY=(%ld,%ld)cm rms=%ldcm rssi=%lddBm cfo=%ld.%ldppm imu=%s(%dmg)\r\n",
-               (unsigned long)s_fix_total, s_block_best.block_idx,
-               (unsigned)(s_block_best.round_idx + 1U), s_block_best.anchor_count,
-               (unsigned)s_block_best.has_final,
-               (long)x_cm, (long)y_cm, (long)rms_cm, (long)rssi_i,
-               (long)(cfo_x10 / 10), (long)(labs(cfo_x10) % 10),
-               imu_str, (int)s_last_acc_mg);
+    if (s_block_best.is_multi_zone)
+    {
+        DLTDOA_LOG("[DLTDOA] FIX #%lu blk=%u FUSE(%uz,%ub,in=%u/%u) raw=(%ld,%ld) XY=(%ld,%ld)cm rms=%ldcm rssi=%lddBm cfo=%ld.%ldppm imu=%s(%dmg)\r\n",
+                   (unsigned long)s_fix_total, s_block_best.block_idx,
+                   (unsigned)s_block_best.round_count, (unsigned)s_block_best.anchor_count,
+                   (unsigned)s_block_best.inlier_count, (unsigned)s_block_best.pair_count,
+                   (long)rx_cm, (long)ry_cm, (long)x_cm, (long)y_cm, (long)rms_cm, (long)rssi_i,
+                   (long)(cfo_x10 / 10), (long)(labs(cfo_x10) % 10),
+                   imu_str, (int)s_last_acc_mg);
+    }
+    else
+    {
+        DLTDOA_LOG("[DLTDOA] FIX #%lu blk=%u Z%u anc=%u fin=%u XY=(%ld,%ld)cm rms=%ldcm rssi=%lddBm cfo=%ld.%ldppm imu=%s(%dmg)\r\n",
+                   (unsigned long)s_fix_total, s_block_best.block_idx,
+                   (unsigned)(s_block_best.round_idx + 1U), s_block_best.anchor_count,
+                   (unsigned)s_block_best.has_final,
+                   (long)x_cm, (long)y_cm, (long)rms_cm, (long)rssi_i,
+                   (long)(cfo_x10 / 10), (long)(labs(cfo_x10) % 10),
+                   imu_str, (int)s_last_acc_mg);
+    }
 
     ble_broadcast_fix(&s_last_fix);
     if ((now_tick - s_led_last_hb_tick) >= pdMS_TO_TICKS(1000U))
@@ -3445,7 +3744,11 @@ void dltdoa_rx_init(void)
     s_locked_zone_rr   = 0xFFU;
     s_zone_chal_rr     = 0xFFU;
     s_zone_chal_streak = 0U;
-    tdoa_pair_filter_reset();
+    s_has_dyn_bounds   = false;
+    s_dyn_min_x        = DLTDOA_ROOM_MIN_X;
+    s_dyn_max_x        = DLTDOA_ROOM_MAX_X;
+    s_dyn_min_y        = DLTDOA_ROOM_MIN_Y;
+    s_dyn_max_y        = DLTDOA_ROOM_MAX_Y;
     kalman_2d_reset(&s_kalman);
     s_last_fix_tick    = 0;
     s_miss_count       = 0;
@@ -3477,7 +3780,7 @@ void dltdoa_rx_init(void)
     dwt_configuresleep(DWT_CONFIG, DWT_PRES_SLEEP | DWT_WAKE_WUP | DWT_WAKE_CSN | DWT_SLP_EN);
     dltdoa_radio_apply_cfg();
 
-    DLTDOA_LOG("[DLTDOA] INIT OK: Ch%u Code=%u SFD=%u SP1 SID=0x%08lX Skip=%u Sleep=%u BLE=%u IMU=%s Filter=Kalman2D+ZUPT\r\n",
+    DLTDOA_LOG("[DLTDOA] INIT OK: Ch%u Code=%u SFD=%u SP1 SID=0x%08lX Skip=%u Sleep=%u BLE=%u IMU=%s Filter=NZoneCauchy+EKF2x2\r\n",
                (unsigned)DLTDOA_CHANNEL, (unsigned)DLTDOA_PREAMBLE_CODE, (unsigned)DLTDOA_SFD_ID,
                (unsigned long)DLTDOA_SESSION_ID, (unsigned)DLTDOA_BLOCK_SKIP,
                (unsigned)DLTDOA_SLEEP_ENABLE, (unsigned)DLTDOA_BLE_TX_ENABLE,
