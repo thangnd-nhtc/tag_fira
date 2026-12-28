@@ -17,6 +17,9 @@
  *  - Non-connectable BLE position broadcast via advertising_send()
  */
 
+#ifndef DLTDOA_HOST_TEST
+#include "tag_config.h"
+#endif
 #include "dltdoa_rx.h"
 
 #include <math.h>
@@ -24,7 +27,6 @@
 #include <string.h>
 
 #ifndef DLTDOA_HOST_TEST
-#include "tag_config.h"
 #include "uwb_config.h"
 #include "ble_stack.h"
 #include "wdt_timer.h"
@@ -55,12 +57,12 @@ extern void reset_DWIC(void);
 #define DLTDOA_TS40_MASK        0x000000FFFFFFFFFFULL
 #define DLTDOA_TS40_MOD         0x0000010000000000ULL
 
-/* Phase 2 timing windows (ms) — supports 1-Zone (R0) and 3-Zone (R0/R1/R2 @ 0..60ms) */
+/* Phase 2 timing windows (ms) — supports 1-Zone (R0) and 3-Zone (R0/R1/R2 @ 0..50ms) */
 #ifndef DLTDOA_NUM_ROUNDS
 #define DLTDOA_NUM_ROUNDS       3U
 #endif
-#define DLTDOA_ACTIVE_WINDOW_MS 58U   /* Covers 3 Rounds x 20 ms (0..50 ms) + 8 ms margin */
-#define DLTDOA_WAKE_MARGIN_MS   18U   /* Covers QM33110 ~5 ms wake + ~5 ms cfg + 8 ms pre-Poll margin */
+#define DLTDOA_ACTIVE_WINDOW_MS 52U   /* Covers 3 Rounds x 20 ms (0..50 ms) + 2 ms margin */
+#define DLTDOA_WAKE_MARGIN_MS   10U   /* Covers QM33110 ~4 ms wake + ~3 ms cfg + 3 ms pre-Poll margin */
 #define DLTDOA_ACQUIRE_SLICE_MS 65U   /* Polling slice while unsynced */
 #define DLTDOA_ROUND_TAIL_MS    16U   /* Keep RX open >= 16 ms after Poll to guarantee Resp + Final */
 #define DLTDOA_MISS_RESYNC_MAX  4U    /* Consecutive missed blocks before ACQUIRE */
@@ -2594,6 +2596,24 @@ static bool dltdoa_imu_poll_stationary(void)
     return ((now - s_last_motion_tick) >= pdMS_TO_TICKS(DLTDOA_IMU_ZUPT_HOLD_MS));
 }
 
+static uint32_t dltdoa_get_active_block_skip(void)
+{
+    if (!s_imu_available)
+    {
+        return DLTDOA_SKIP_MOVING;
+    }
+    uint32_t still_ms = (uint32_t)((xTaskGetTickCount() - s_last_motion_tick) * portTICK_PERIOD_MS);
+    if (still_ms >= DLTDOA_DEEP_IDLE_ENTER_MS)
+    {
+        return DLTDOA_SKIP_DEEP_IDLE;
+    }
+    if (still_ms >= DLTDOA_IDLE_ENTER_MS)
+    {
+        return DLTDOA_SKIP_IDLE;
+    }
+    return DLTDOA_SKIP_MOVING;
+}
+
 static void anchor_cache_recompute_bounds(void)
 {
     double min_x = 1e9, max_x = -1e9, min_y = 1e9, max_y = -1e9;
@@ -2669,7 +2689,7 @@ static void dltdoa_radio_apply_cfg(void)
     dwt_configure(&s_dltdoa_uwb_cfg);
     dwt_configciadiag(DW_CIA_DIAG_LOG_ALL);
     dwt_setrxantennadelay(RX_ANT_DLY);
-    dwt_setlnapamode(DWT_LNA_ENABLE | DWT_PA_ENABLE);
+    dwt_setlnapamode(DWT_LNA_ENABLE);
     dwt_configureframefilter(DWT_FF_DISABLE, 0);
     dwt_setpreambledetecttimeout(0);
     dwt_setrxtimeout(0);
@@ -2845,8 +2865,8 @@ static void ble_broadcast_anchor_next(void)
     beacon_frame_send.minor.low_byte  = (uint8_t)(a->mac & 0xFFU);
     beacon_frame_send.measured_rssi   = -60;
 
-    /* 5-event burst @ 22ms (~110ms total) finishes well before DW3000 wakes for next 250ms block */
-    advertising_send_burst(&beacon_frame_send, 5U, 22U);
+    /* 3-event burst @ 20ms (~60ms total) saves ~40% BLE energy vs 5x22ms */
+    advertising_send_burst(&beacon_frame_send, 3U, 20U);
 }
 
 static void ble_broadcast_fix(const dltdoa_fix_t *fix)
@@ -2898,8 +2918,8 @@ static void ble_broadcast_fix(const dltdoa_fix_t *fix)
     beacon_frame_send.minor.low_byte  = (uint8_t)(fix->block_idx & 0xFFU);
     beacon_frame_send.measured_rssi  = -60;
 
-    /* 5-event burst @ 22ms (~110ms total) finishes well inside sleep window before DW3000 wake */
-    advertising_send_burst(&beacon_frame_send, 5U, 22U);
+    /* 3-event burst @ 20ms (~60ms total) finishes well inside sleep window before DW3000 wake */
+    advertising_send_burst(&beacon_frame_send, 3U, 20U);
 #else
     (void)fix;
 #endif
@@ -3405,10 +3425,11 @@ static void round_finish_and_solve(void)
     }
 
     ble_broadcast_fix(&s_last_fix);
-    if ((now_tick - s_led_last_hb_tick) >= pdMS_TO_TICKS(1000U))
+    uint32_t led_hb_ms = (dltdoa_get_active_block_skip() > DLTDOA_SKIP_MOVING) ? 4000U : 2000U;
+    if ((now_tick - s_led_last_hb_tick) >= pdMS_TO_TICKS(led_hb_ms))
     {
         s_led_last_hb_tick     = now_tick;
-        s_led_pending_pulse_ms = 40U;
+        s_led_pending_pulse_ms = 12U;
     }
     block_best_reset();
 }
@@ -3519,9 +3540,9 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire)
                     }
                     else
                     {
-                        /* In TRACK mode, cap RX end at first_rx + 56 ms (all 3 Rounds 0..48 ms done)
-                         * so we immediately decrypt + broadcast BLE instead of idling +25 ms */
-                        TickType_t fast_end = rx_tick + pdMS_TO_TICKS(56U);
+                        /* In TRACK mode, cap RX end at first_rx + 50 ms (all 3 Rounds 0..48 ms done)
+                         * so we immediately sleep + decrypt instead of idling */
+                        TickType_t fast_end = rx_tick + pdMS_TO_TICKS(50U);
                         if ((int32_t)(deadline - fast_end) > 0)
                         {
                             deadline = fast_end;
@@ -3703,9 +3724,11 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire)
     return got_any_dtm;
 }
 
-static void sleep_with_wdt(uint32_t sleep_ms)
+static bool sleep_with_wdt(uint32_t sleep_ms, bool wake_on_motion)
 {
     uint32_t rem = sleep_ms;
+    bool woke_early = false;
+
     if (s_led_pending_pulse_ms > 0U && rem >= 10U)
     {
         uint32_t pulse = (rem > s_led_pending_pulse_ms) ? s_led_pending_pulse_ms : rem;
@@ -3723,7 +3746,25 @@ static void sleep_with_wdt(uint32_t sleep_ms)
         vTaskDelay(pdMS_TO_TICKS(chunk));
         dltdoa_feed_all_wdt();
         rem -= chunk;
+
+        /* Instant wake-on-motion during long stationary sleeps (2s / 4s) */
+        if (wake_on_motion && s_imu_available && rem > 150U)
+        {
+            int16_t acc_mg = 0;
+            bool latched = false;
+            if (lis2_poll_motion_mg(&acc_mg, &latched))
+            {
+                s_last_acc_mg = acc_mg;
+                if (latched || acc_mg >= DLTDOA_IMU_MOVE_THS_MG)
+                {
+                    s_last_motion_tick = xTaskGetTickCount();
+                    woke_early = true;
+                    break;
+                }
+            }
+        }
     }
+    return woke_early;
 }
 
 void dltdoa_rx_init(void)
@@ -3755,11 +3796,11 @@ void dltdoa_rx_init(void)
     s_rx_err_total         = 0;
     s_fix_total            = 0;
     s_led_last_hb_tick     = xTaskGetTickCount();
-    s_led_pending_pulse_ms = 40U;
+    s_led_pending_pulse_ms = 12U;
     LED1_OFF();
     LED2_OFF();
 
-    /* Initialize LIS2DE12 HPF accelerometer for Kalman ZUPT (safe non-blocking fallback) */
+    /* Initialize LIS2DE12 HPF accelerometer for Kalman ZUPT & adaptive sleep */
     s_imu_available    = lis2_init_dltdoa();
     s_last_motion_tick = xTaskGetTickCount();
     s_last_acc_mg      = 0;
@@ -3775,11 +3816,12 @@ void dltdoa_rx_init(void)
     dwt_configuresleep(DWT_CONFIG, DWT_PRES_SLEEP | DWT_WAKE_WUP | DWT_WAKE_CSN | DWT_SLP_EN);
     dltdoa_radio_apply_cfg();
 
-    DLTDOA_LOG("[DLTDOA] INIT OK: Ch%u Code=%u SFD=%u SP1 SID=0x%08lX Skip=%u Sleep=%u BLE=%u IMU=%s Filter=NZoneCauchy+EKF2x2\r\n",
+    DLTDOA_LOG("[DLTDOA] INIT OK: Ch%u Code=%u SFD=%u SP1 SID=0x%08lX AdaptiveSkip=%u/%u/%u Sleep=%u BLE=%u(+%ddBm) IMU=%s\r\n",
                (unsigned)DLTDOA_CHANNEL, (unsigned)DLTDOA_PREAMBLE_CODE, (unsigned)DLTDOA_SFD_ID,
-               (unsigned long)DLTDOA_SESSION_ID, (unsigned)DLTDOA_BLOCK_SKIP,
+               (unsigned long)DLTDOA_SESSION_ID,
+               (unsigned)DLTDOA_SKIP_MOVING, (unsigned)DLTDOA_SKIP_IDLE, (unsigned)DLTDOA_SKIP_DEEP_IDLE,
                (unsigned)DLTDOA_SLEEP_ENABLE, (unsigned)DLTDOA_BLE_TX_ENABLE,
-               s_imu_available ? "LIS2DE12" : "NONE");
+               (int)BLE_ADV_TX_POWER_DBM, s_imu_available ? "LIS2DE12" : "NONE");
 }
 
 void dltdoa_rx_step(void)
@@ -3800,37 +3842,44 @@ void dltdoa_rx_step(void)
                 block_best_reset();
                 s_miss_count  = 0;
                 s_sched_state = DLTDOA_STATE_TRACK;
-                DLTDOA_LOG("[DLTDOA] SYNC LOCKED -> TRACK mode (period=%ums)\r\n",
-                           (unsigned)((1U + DLTDOA_BLOCK_SKIP) * DLTDOA_BLOCK_DURATION_MS));
+                DLTDOA_LOG("[DLTDOA] SYNC LOCKED -> TRACK mode (adaptive skip=%u)\r\n",
+                           (unsigned)dltdoa_get_active_block_skip());
             }
         }
         else
         {
             s_acq_empty++;
-            if (s_acq_empty >= 15U)
-            {
-                s_acq_empty = 0;
-                dltdoa_uwb_recover("acquire_idle");
-            }
             static TickType_t s_hb_tick = 0;
             TickType_t now = xTaskGetTickCount();
-            if ((now - s_hb_tick) >= pdMS_TO_TICKS(2000U))
+            if ((now - s_hb_tick) >= pdMS_TO_TICKS(4000U))
             {
                 s_hb_tick = now;
                 DLTDOA_LOG("[DLTDOA] ACQUIRE... rx_ok=%lu rx_err=%lu\r\n",
                            (unsigned long)s_rx_good_total, (unsigned long)s_rx_err_total);
-                LED1_OFF();
-                LED2_ON();
-                vTaskDelay(pdMS_TO_TICKS(35U));
-                LED2_OFF();
-                dltdoa_feed_all_wdt();
+                s_led_pending_pulse_ms = 12U;
+            }
+
+            /* Sleep DW3000 between ACQUIRE slices so missing anchors don't burn 100% RX (~220 mW) */
+            bool is_idle = (dltdoa_get_active_block_skip() > DLTDOA_SKIP_MOVING);
+            uint32_t acq_sleep_ms = is_idle ? DLTDOA_ACQ_SLEEP_IDLE_MS : DLTDOA_ACQ_SLEEP_MOVE_MS;
+#if DLTDOA_SLEEP_ENABLE
+            dwt_entersleep(DWT_DW_IDLE);
+            (void)sleep_with_wdt(acq_sleep_ms, is_idle);
+            dltdoa_uwb_recover("acq_wake");
+#else
+            (void)sleep_with_wdt(acq_sleep_ms, is_idle);
+#endif
+            if (s_acq_empty >= 20U)
+            {
+                s_acq_empty = 0;
             }
         }
         return;
     }
 
-    /* --- Phase 2: Synchronized 250 ms Block TRACK Mode --- */
-    uint32_t period_ms = (1U + DLTDOA_BLOCK_SKIP) * DLTDOA_BLOCK_DURATION_MS;
+    /* --- Phase 2: Adaptive Synchronized Block TRACK Mode --- */
+    uint32_t active_skip = dltdoa_get_active_block_skip();
+    uint32_t period_ms   = (1U + active_skip) * DLTDOA_BLOCK_DURATION_MS;
     TickType_t target_wake = s_last_poll_tick + pdMS_TO_TICKS(period_ms - DLTDOA_WAKE_MARGIN_MS);
     TickType_t now = xTaskGetTickCount();
 
@@ -3841,12 +3890,25 @@ void dltdoa_rx_step(void)
         {
             sleep_ms = period_ms - DLTDOA_WAKE_MARGIN_MS;
         }
+        bool wake_on_motion = (active_skip > DLTDOA_SKIP_MOVING);
 #if DLTDOA_SLEEP_ENABLE
         dwt_entersleep(DWT_DW_IDLE);
-        sleep_with_wdt(sleep_ms);
+        bool woke_early = sleep_with_wdt(sleep_ms, wake_on_motion);
+        if (woke_early)
+        {
+            /* Align wake cleanly to the next 250 ms superframe boundary after motion */
+            TickType_t wnow = xTaskGetTickCount();
+            uint32_t elapsed_ms = (uint32_t)((wnow - s_last_poll_tick) * portTICK_PERIOD_MS);
+            uint32_t next_blk_ms = ((elapsed_ms / DLTDOA_BLOCK_DURATION_MS) + 1U) * DLTDOA_BLOCK_DURATION_MS;
+            if (next_blk_ms > elapsed_ms + DLTDOA_WAKE_MARGIN_MS + 5U)
+            {
+                uint32_t rem_align = next_blk_ms - elapsed_ms - DLTDOA_WAKE_MARGIN_MS;
+                (void)sleep_with_wdt(rem_align, false);
+            }
+        }
         dltdoa_uwb_recover("post_sleep");
 #else
-        sleep_with_wdt(sleep_ms);
+        (void)sleep_with_wdt(sleep_ms, wake_on_motion);
 #endif
     }
 
@@ -3862,13 +3924,13 @@ void dltdoa_rx_step(void)
     else
     {
         s_miss_count++;
-        /* Advance synthetic poll tick so next wake stays phase-aligned */
+        /* Advance synthetic poll tick to keep phase-aligned on next block */
         s_last_poll_tick += pdMS_TO_TICKS(period_ms);
         TickType_t miss_now = xTaskGetTickCount();
-        if ((miss_now - s_led_last_hb_tick) >= pdMS_TO_TICKS(2000U))
+        if ((miss_now - s_led_last_hb_tick) >= pdMS_TO_TICKS(4000U))
         {
             s_led_last_hb_tick     = miss_now;
-            s_led_pending_pulse_ms = 35U;
+            s_led_pending_pulse_ms = 12U;
         }
         if (s_miss_count >= DLTDOA_MISS_RESYNC_MAX)
         {

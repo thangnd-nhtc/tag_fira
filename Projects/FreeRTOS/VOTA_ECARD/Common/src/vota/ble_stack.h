@@ -14,7 +14,7 @@
 #define APP_BLE_CONN_CFG_TAG            1
 #define NON_CONNECTABLE_ADV_INTERVAL    MSEC_TO_UNITS(100, UNIT_0_625_MS)
 #define APP_COMPANY_IDENTIFIER          0x0059
-#define BLE_ADV_TX_POWER_DBM            8 /* Max BLE TX power on nRF52833 / ISP3080 (+8 dBm) */
+#define BLE_ADV_TX_POWER_DBM            4 /* +4 dBm: >25m indoor range with ~40% lower peak current than +8 dBm */
 
 typedef struct __attribute__((packed))
 {
