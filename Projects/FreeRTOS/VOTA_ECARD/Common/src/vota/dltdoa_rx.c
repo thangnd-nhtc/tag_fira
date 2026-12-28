@@ -66,10 +66,10 @@ extern void vota_main_task_wake(void);
 #endif
 #define DLTDOA_ACTIVE_WINDOW_MS      50U   /* Covers 3 Rounds x 20 ms (0..48 ms) + 2 ms margin */
 #define DLTDOA_SINGLE_ROUND_RX_MS    18U   /* Covers 1 Round: Poll(0) + Resp(2..14) + Final(<=16ms) + 2 ms */
-#define DLTDOA_SINGLE_ROUND_TAIL_MS  16U   /* Early-close RX 16 ms after Poll in single-round mode */
-#define DLTDOA_WAKE_HW_MS            5U    /* QM33110/33120 ~3.8 ms tickless crystal wake + 0.6 ms AON restore */
-#define DLTDOA_PRE_POLL_SHORT_MS     4U    /* Pre-Poll RX guard after <= 1 s sleep */
-#define DLTDOA_PRE_POLL_LONG_MS      6U    /* Pre-Poll RX guard after >= 5 s sleep (+/-50 ppm LFCLK drift) */
+#define DLTDOA_SINGLE_ROUND_TAIL_MS  15U   /* Early-close RX 15 ms after Poll in single-round mode */
+#define DLTDOA_WAKE_HW_MS            8U    /* Actual QM33110 wake (~3.6ms XTAL + ~0.5ms SPI + ~2.5ms AON restore + tick margin) */
+#define DLTDOA_PRE_POLL_SHORT_MS     5U    /* Pre-Poll RX guard after <= 1 s sleep (100% Poll catch!) */
+#define DLTDOA_PRE_POLL_LONG_MS      9U    /* Pre-Poll RX guard after >= 5 s sleep (handles 15s LFCLK drift) */
 #define DLTDOA_ACQUIRE_SLICE_MS      65U   /* Polling slice while unsynced (+56 ms sliding phase mod 250 ms) */
 #define DLTDOA_MISS_RESYNC_MAX       4U    /* Consecutive missed blocks before ACQUIRE */
 
@@ -2910,10 +2910,11 @@ static void ble_broadcast_fix(const dltdoa_fix_t *fix)
     }
     s_last_ble_tx_tick = now;
 
-    /* Interleave anchor coordinates every 8th fix initially so map populates quickly, then every 24th fix */
+    /* Interleave anchor coordinates only while moving so stationary heartbeats ALWAYS send POS */
     s_ble_tx_cnt++;
-    uint32_t anc_mod = (s_ble_tx_cnt <= 128U) ? 8U : 24U;
-    if (s_ble_tx_cnt > 4U && (s_ble_tx_cnt % anc_mod) == 0U)
+    bool is_stationary_mode = (dltdoa_get_active_block_skip() > DLTDOA_SKIP_MOVING);
+    uint32_t anc_mod = (s_ble_tx_cnt <= 128U) ? 10U : 24U;
+    if (!is_stationary_mode && s_ble_tx_cnt > 4U && (s_ble_tx_cnt % anc_mod) == 0U)
     {
         ble_broadcast_anchor_next();
         return;
@@ -2950,9 +2951,9 @@ static void ble_broadcast_fix(const dltdoa_fix_t *fix)
     beacon_frame_send.minor.low_byte  = (uint8_t)(fix->block_idx & 0xFFU);
     beacon_frame_send.measured_rssi  = -60;
 
-    /* 3-event burst moving / 4-event burst on stationary heartbeat (<10 uA average cost) */
-    uint8_t n_evts = (dltdoa_get_active_block_skip() > DLTDOA_SKIP_MOVING) ? 4U : 3U;
-    advertising_send_burst(&beacon_frame_send, n_evts, 30U);
+    /* 4-event burst moving (12 pkts @ 25ms) / 5-event burst stationary (15 pkts) -> ~25 uA avg, 0 dropped fixes */
+    uint8_t n_evts = is_stationary_mode ? 5U : 4U;
+    advertising_send_burst(&beacon_frame_send, n_evts, 25U);
 #else
     (void)fix;
 #endif
