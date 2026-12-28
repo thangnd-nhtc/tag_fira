@@ -3726,10 +3726,61 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire)
     return got_any_dtm;
 }
 
+/* nRF52833 Errata 195: SPIM3 leaks ~1.5-2 mA after disable unless power-cycled via 0x4002F004.
+ * Save & restore the 6 config registers around deep sleep so qhal SPIM3 keeps working cleanly. */
+typedef struct
+{
+    uint32_t psel_sck;
+    uint32_t psel_mosi;
+    uint32_t psel_miso;
+    uint32_t frequency;
+    uint32_t config;
+    uint32_t orc;
+    bool     saved;
+} spim3_regs_t;
+
+static spim3_regs_t s_spim3_ctx = {0};
+
+static void dltdoa_dw_enter_deepsleep(void)
+{
+    dwt_forcetrxoff();
+    /* True DEEPSLEEP (DWT_PRES_SLEEP=0 -> ~0.2 uA, wake via P0.29 WAKEUP pin or CSN) */
+    dwt_configuresleep(DWT_CONFIG, DWT_WAKE_WUP | DWT_WAKE_CSN | DWT_SLP_EN);
+    dwt_entersleep(DWT_DW_IDLE_RC);
+
+    /* Power-cycle NRF_SPIM3 per nRF52833 Errata 195 */
+    s_spim3_ctx.psel_sck  = NRF_SPIM3->PSEL.SCK;
+    s_spim3_ctx.psel_mosi = NRF_SPIM3->PSEL.MOSI;
+    s_spim3_ctx.psel_miso = NRF_SPIM3->PSEL.MISO;
+    s_spim3_ctx.frequency = NRF_SPIM3->FREQUENCY;
+    s_spim3_ctx.config    = NRF_SPIM3->CONFIG;
+    s_spim3_ctx.orc       = NRF_SPIM3->ORC;
+    s_spim3_ctx.saved     = true;
+
+    NRF_SPIM3->ENABLE = 0;
+    *(volatile uint32_t *)0x4002F004UL = 1UL;
+}
+
+static void dltdoa_spim3_restore(void)
+{
+    if (!s_spim3_ctx.saved)
+    {
+        return;
+    }
+    NRF_SPIM3->PSEL.SCK  = s_spim3_ctx.psel_sck;
+    NRF_SPIM3->PSEL.MOSI = s_spim3_ctx.psel_mosi;
+    NRF_SPIM3->PSEL.MISO = s_spim3_ctx.psel_miso;
+    NRF_SPIM3->FREQUENCY = s_spim3_ctx.frequency;
+    NRF_SPIM3->CONFIG    = s_spim3_ctx.config;
+    NRF_SPIM3->ORC       = s_spim3_ctx.orc;
+    s_spim3_ctx.saved    = false;
+}
+
 static bool sleep_with_wdt(uint32_t sleep_ms, bool wake_on_motion)
 {
     uint32_t rem = sleep_ms;
     bool woke_early = false;
+    uint32_t imu_accum_ms = 0U;
 
 #if DLTDOA_LED_ENABLE
     if (s_led_pending_pulse_ms > 0U && rem >= 10U)
@@ -3746,14 +3797,16 @@ static bool sleep_with_wdt(uint32_t sleep_ms, bool wake_on_motion)
 #endif
     while (rem > 0U)
     {
-        uint32_t chunk = (rem > 200U) ? 200U : rem;
+        uint32_t chunk = (rem > 250U) ? 250U : rem;
         vTaskDelay(pdMS_TO_TICKS(chunk));
         dltdoa_feed_all_wdt();
         rem -= chunk;
+        imu_accum_ms += chunk;
 
-        /* Instant wake-on-motion during long stationary sleeps (2s / 4s) */
-        if (wake_on_motion && s_imu_available && rem > 150U)
+        /* Poll IMU every 500 ms during long stationary sleeps (2s / 4s) for wake-on-motion */
+        if (wake_on_motion && s_imu_available && rem > 150U && imu_accum_ms >= 500U)
         {
+            imu_accum_ms = 0U;
             int16_t acc_mg = 0;
             bool latched = false;
             if (lis2_poll_motion_mg(&acc_mg, &latched))
@@ -3867,8 +3920,9 @@ void dltdoa_rx_step(void)
             bool is_idle = (dltdoa_get_active_block_skip() > DLTDOA_SKIP_MOVING);
             uint32_t acq_sleep_ms = is_idle ? DLTDOA_ACQ_SLEEP_IDLE_MS : DLTDOA_ACQ_SLEEP_MOVE_MS;
 #if DLTDOA_SLEEP_ENABLE
-            dwt_entersleep(DWT_DW_IDLE);
+            dltdoa_dw_enter_deepsleep();
             (void)sleep_with_wdt(acq_sleep_ms, is_idle);
+            dltdoa_spim3_restore();
             dltdoa_uwb_recover("acq_wake");
 #else
             (void)sleep_with_wdt(acq_sleep_ms, is_idle);
@@ -3896,7 +3950,7 @@ void dltdoa_rx_step(void)
         }
         bool wake_on_motion = (active_skip > DLTDOA_SKIP_MOVING);
 #if DLTDOA_SLEEP_ENABLE
-        dwt_entersleep(DWT_DW_IDLE);
+        dltdoa_dw_enter_deepsleep();
         bool woke_early = sleep_with_wdt(sleep_ms, wake_on_motion);
         if (woke_early)
         {
@@ -3910,6 +3964,7 @@ void dltdoa_rx_step(void)
                 (void)sleep_with_wdt(rem_align, false);
             }
         }
+        dltdoa_spim3_restore();
         dltdoa_uwb_recover("post_sleep");
 #else
         (void)sleep_with_wdt(sleep_ms, wake_on_motion);

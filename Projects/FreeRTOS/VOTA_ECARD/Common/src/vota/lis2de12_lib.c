@@ -113,6 +113,9 @@ bool lis2_init_dltdoa(void)
     (void)i2c_read(REFERENCE, &dummy);
     (void)i2c_read(REG_INT1_SRC, &dummy);
 
+    /* Disable TWIM1 when idle to save ~1 mA EasyDMA/HFCLK current on nRF52833 */
+    nrf_drv_twi_disable(&s_twi);
+
     s_lis2_dltdoa_ready = true;
     return true;
 }
@@ -124,9 +127,12 @@ bool lis2_poll_motion_mg(int16_t *acc_mag_mg_out, bool *int_latched_out)
         return false;
     }
 
+    nrf_drv_twi_enable(&s_twi);
+
     uint8_t src = 0;
     if (i2c_read(REG_INT1_SRC, &src) != NRF_SUCCESS)
     {
+        nrf_drv_twi_disable(&s_twi);
         return false;
     }
     if (int_latched_out != NULL)
@@ -136,14 +142,14 @@ bool lis2_poll_motion_mg(int16_t *acc_mag_mg_out, bool *int_latched_out)
 
     uint8_t raw[6];
     uint8_t start_reg = REG_OUT_X_L | 0x80U;
-    if (nrf_drv_twi_tx(&s_twi, LIS2_ADDR, &start_reg, 1, true) != NRF_SUCCESS)
+    if (nrf_drv_twi_tx(&s_twi, LIS2_ADDR, &start_reg, 1, true) != NRF_SUCCESS ||
+        nrf_drv_twi_rx(&s_twi, LIS2_ADDR, raw, 6) != NRF_SUCCESS)
     {
+        nrf_drv_twi_disable(&s_twi);
         return false;
     }
-    if (nrf_drv_twi_rx(&s_twi, LIS2_ADDR, raw, 6) != NRF_SUCCESS)
-    {
-        return false;
-    }
+
+    nrf_drv_twi_disable(&s_twi);
 
     /* 8-bit LP mode @ +/-2g: 15.625 mg/LSB -> approximate integer mg = val * 16 */
     int32_t x = (int32_t)(int8_t)raw[1] * 16;
