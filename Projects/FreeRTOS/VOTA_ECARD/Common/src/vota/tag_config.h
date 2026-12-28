@@ -29,4 +29,7 @@
 /* 1 = broadcast solved (x,y) & anchor list via non-connectable BLE adv */
 #define DLTDOA_BLE_TX_ENABLE        1
 
+/* 0 = keep LED1 & LED2 completely OFF (0 uA LED draw) */
+#define DLTDOA_LED_ENABLE           0
+
 #endif /* TAG_CONFIG_H__ */

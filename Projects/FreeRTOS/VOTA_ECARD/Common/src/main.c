@@ -111,9 +111,11 @@ static void tag_main_task(void *pvParameters)
     SEGGER_RTT_printf(0, "[TAG] uwb_config_init ok\r\n");
 
     led_init();
+#if DLTDOA_LED_ENABLE
     LED1_ON(); LED2_ON();
     vTaskDelay(pdMS_TO_TICKS(150));
     LED1_OFF(); LED2_OFF();
+#endif
 
     advertising_init();
     SEGGER_RTT_printf(0, "[TAG] ble init ok\r\n");

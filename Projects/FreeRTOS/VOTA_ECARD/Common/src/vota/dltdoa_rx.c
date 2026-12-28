@@ -3425,12 +3425,14 @@ static void round_finish_and_solve(void)
     }
 
     ble_broadcast_fix(&s_last_fix);
+#if DLTDOA_LED_ENABLE
     uint32_t led_hb_ms = (dltdoa_get_active_block_skip() > DLTDOA_SKIP_MOVING) ? 4000U : 2000U;
     if ((now_tick - s_led_last_hb_tick) >= pdMS_TO_TICKS(led_hb_ms))
     {
         s_led_last_hb_tick     = now_tick;
         s_led_pending_pulse_ms = 12U;
     }
+#endif
     block_best_reset();
 }
 
@@ -3729,6 +3731,7 @@ static bool sleep_with_wdt(uint32_t sleep_ms, bool wake_on_motion)
     uint32_t rem = sleep_ms;
     bool woke_early = false;
 
+#if DLTDOA_LED_ENABLE
     if (s_led_pending_pulse_ms > 0U && rem >= 10U)
     {
         uint32_t pulse = (rem > s_led_pending_pulse_ms) ? s_led_pending_pulse_ms : rem;
@@ -3740,6 +3743,7 @@ static bool sleep_with_wdt(uint32_t sleep_ms, bool wake_on_motion)
         dltdoa_feed_all_wdt();
         rem -= pulse;
     }
+#endif
     while (rem > 0U)
     {
         uint32_t chunk = (rem > 200U) ? 200U : rem;
@@ -3796,7 +3800,7 @@ void dltdoa_rx_init(void)
     s_rx_err_total         = 0;
     s_fix_total            = 0;
     s_led_last_hb_tick     = xTaskGetTickCount();
-    s_led_pending_pulse_ms = 12U;
+    s_led_pending_pulse_ms = 0U;
     LED1_OFF();
     LED2_OFF();
 
