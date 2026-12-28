@@ -20,10 +20,11 @@
 #define DLTDOA_IDLE_ENTER_MS        3000U
 #define DLTDOA_DEEP_IDLE_ENTER_MS   15000U
 
-/* ACQUIRE mode progressive sleep backoff when Anchors are powered OFF / out of range */
-#define DLTDOA_ACQ_SLEEP_FAST_MS    440U   /* First 6 slices (~3s) on boot for <1s fast lock */
-#define DLTDOA_ACQ_SLEEP_MOVE_MS    2440U  /* Moving out of coverage (~2.4% duty) */
-#define DLTDOA_ACQ_SLEEP_IDLE_MS    9940U  /* Stationary without anchors (~0.6% duty, <2.2 mW) */
+/* ACQUIRE mode progressive sleep backoff (chosen so slice(65ms)+wake(5ms)+sleep shifts +56ms mod 250ms,
+ * sweeping 100% of the 250 ms block in <=5 slices with zero modulo-250 blind spots!) */
+#define DLTDOA_ACQ_SLEEP_FAST_MS    236U   /* First 8 slices (~2.4s) on boot for <1s fast lock */
+#define DLTDOA_ACQ_SLEEP_MOVE_MS    2236U  /* Moving out of coverage (~2.8% duty, +56ms phase shift) */
+#define DLTDOA_ACQ_SLEEP_IDLE_MS    9736U  /* Stationary without anchors (~0.65% duty, <2.2 mW) */
 
 /* 1 = QM33110 true DEEPSLEEP (0.2 uA) + RTC1 tickless scheduled wake between rounds */
 #define DLTDOA_SLEEP_ENABLE         1

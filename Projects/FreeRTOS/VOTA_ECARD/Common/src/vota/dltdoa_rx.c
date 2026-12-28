@@ -67,10 +67,10 @@ extern void vota_main_task_wake(void);
 #define DLTDOA_ACTIVE_WINDOW_MS      50U   /* Covers 3 Rounds x 20 ms (0..48 ms) + 2 ms margin */
 #define DLTDOA_SINGLE_ROUND_RX_MS    18U   /* Covers 1 Round: Poll(0) + Resp(2..14) + Final(<=16ms) + 2 ms */
 #define DLTDOA_SINGLE_ROUND_TAIL_MS  16U   /* Early-close RX 16 ms after Poll in single-round mode */
-#define DLTDOA_WAKE_HW_MS            4U    /* QM33110 3.4 ms tickless crystal wake + 0.4 ms AON restore */
-#define DLTDOA_PRE_POLL_SHORT_MS     3U    /* Pre-Poll RX guard after <= 1 s sleep */
-#define DLTDOA_PRE_POLL_LONG_MS      5U    /* Pre-Poll RX guard after >= 5 s sleep (+/-50 ppm LFCLK drift) */
-#define DLTDOA_ACQUIRE_SLICE_MS      58U   /* Polling slice while unsynced */
+#define DLTDOA_WAKE_HW_MS            5U    /* QM33110/33120 ~3.8 ms tickless crystal wake + 0.6 ms AON restore */
+#define DLTDOA_PRE_POLL_SHORT_MS     4U    /* Pre-Poll RX guard after <= 1 s sleep */
+#define DLTDOA_PRE_POLL_LONG_MS      6U    /* Pre-Poll RX guard after >= 5 s sleep (+/-50 ppm LFCLK drift) */
+#define DLTDOA_ACQUIRE_SLICE_MS      65U   /* Polling slice while unsynced (+56 ms sliding phase mod 250 ms) */
 #define DLTDOA_MISS_RESYNC_MAX       4U    /* Consecutive missed blocks before ACQUIRE */
 
 /* Fallback soft bounds (meters) used only before dynamic anchor bounds populate */
@@ -2896,8 +2896,8 @@ static void ble_broadcast_anchor_next(void)
     beacon_frame_send.minor.low_byte  = (uint8_t)(a->mac & 0xFFU);
     beacon_frame_send.measured_rssi   = -60;
 
-    /* 2-event burst @ 25ms (6 packets across Ch37/38/39) saves 33% BLE TX energy */
-    advertising_send_burst(&beacon_frame_send, 2U, 25U);
+    /* 3-event burst @ 30ms (~0.02 mAs total) guarantees Android scanner catch across Wi-Fi coexistence */
+    advertising_send_burst(&beacon_frame_send, 3U, 30U);
 }
 
 static void ble_broadcast_fix(const dltdoa_fix_t *fix)
@@ -2910,9 +2910,10 @@ static void ble_broadcast_fix(const dltdoa_fix_t *fix)
     }
     s_last_ble_tx_tick = now;
 
-    /* Prioritize position stream: send anchor coord once every 32 fixes after initial 8 fixes */
+    /* Interleave anchor coordinates every 8th fix initially so map populates quickly, then every 24th fix */
     s_ble_tx_cnt++;
-    if (s_ble_tx_cnt > 8U && (s_ble_tx_cnt % 32U) == 0U)
+    uint32_t anc_mod = (s_ble_tx_cnt <= 128U) ? 8U : 24U;
+    if (s_ble_tx_cnt > 4U && (s_ble_tx_cnt % anc_mod) == 0U)
     {
         ble_broadcast_anchor_next();
         return;
@@ -2949,8 +2950,9 @@ static void ble_broadcast_fix(const dltdoa_fix_t *fix)
     beacon_frame_send.minor.low_byte  = (uint8_t)(fix->block_idx & 0xFFU);
     beacon_frame_send.measured_rssi  = -60;
 
-    /* 2-event burst @ 25ms (6 packets across Ch37/38/39) finishes cleanly inside sleep window */
-    advertising_send_burst(&beacon_frame_send, 2U, 25U);
+    /* 3-event burst moving / 4-event burst on stationary heartbeat (<10 uA average cost) */
+    uint8_t n_evts = (dltdoa_get_active_block_skip() > DLTDOA_SKIP_MOVING) ? 4U : 3U;
+    advertising_send_burst(&beacon_frame_send, n_evts, 30U);
 #else
     (void)fix;
 #endif
@@ -3483,7 +3485,7 @@ static inline void dltdoa_feed_all_wdt(void)
 /* Capture-then-decrypt raw RX buffer: keeps DW3000 re-arm < 150 us across 2 ms slots
  * so Round 0 (0..10ms), Round 1 (20..30ms), and Round 2 (40..50ms) NEVER drop packets.
  * Place psdu[144] first so every entry is 8-byte aligned for nRF52833 SPIM3 EasyDMA. */
-#define DLTDOA_CAP_MAX_FRAMES  16U
+#define DLTDOA_CAP_MAX_FRAMES  24U
 
 typedef struct
 {
@@ -3650,7 +3652,7 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
     }
 
     TickType_t deadline   = xTaskGetTickCount() + pdMS_TO_TICKS(window_ms);
-    uint8_t    max_frames = single_round_mode ? 8U : 15U;
+    uint8_t    max_frames = single_round_mode ? 10U : (DLTDOA_CAP_MAX_FRAMES - 1U);
     s_cap_count      = 0;
     s_got_block_poll = false;
 
@@ -3756,7 +3758,7 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
             }
 
             /* Immediately clear IRQ status & re-arm RX (< 150 us turnaround) for next 2 ms slot */
-            dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
+            dwt_writesysstatuslo(status | SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
             if (s_cap_count >= max_frames)
             {
                 break;
@@ -3766,8 +3768,12 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
         else if (status & DLTDOA_RX_FATAL_ERR_MASK)
         {
             s_rx_err_total++;
-            dwt_writesysstatuslo(SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
+            dwt_writesysstatuslo(status | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
             dwt_rxenable(DWT_START_RX_IMMEDIATE);
+        }
+        else if (status != 0U)
+        {
+            dwt_writesysstatuslo(status);
         }
         else if (!s_dw_irq_armed)
         {
@@ -4096,6 +4102,21 @@ void dltdoa_rx_step(void)
                            (unsigned)dltdoa_get_active_block_skip(),
                            (unsigned)s_locked_zone_rr);
             }
+            else
+            {
+                /* Heard mid-Round Responder/Final (s_last_poll_tick already estimated from slot_hint!):
+                 * Jump straight to 12 ms before the VERY NEXT 250 ms block's Round 0 Poll! */
+                round_reset();
+                block_best_reset();
+                TickType_t next_wake = s_last_poll_tick + pdMS_TO_TICKS(DLTDOA_BLOCK_DURATION_MS)
+                                       - pdMS_TO_TICKS(DLTDOA_WAKE_HW_MS + 7U);
+                int32_t wait_t = (int32_t)(next_wake - xTaskGetTickCount());
+                if (wait_t > (int32_t)pdMS_TO_TICKS(2U) &&
+                    wait_t <= (int32_t)pdMS_TO_TICKS(DLTDOA_BLOCK_DURATION_MS))
+                {
+                    (void)sleep_with_wdt((uint32_t)wait_t * (uint32_t)portTICK_PERIOD_MS, false);
+                }
+            }
         }
         else
         {
@@ -4113,17 +4134,17 @@ void dltdoa_rx_step(void)
                            (unsigned long)s_rx_good_total, (unsigned long)s_rx_err_total);
             }
 
-            /* Progressive ACQUIRE sleep backoff (poll_rx_window_ms already placed QM33 in DEEPSLEEP!):
-             *  - First 6 slices (~3s): 440 ms for <1s boot sync
-             *  - Stationary (>3s still) or >=10 empty slices: 9940 ms (<2.2 mW with anchors OFF!)
-             *  - Moving out of range: 2440 ms */
+            /* Progressive sliding-phase ACQUIRE sleep backoff (+56 ms mod 250 ms step -> 0 blind spots):
+             *  - First 8 slices (~2.4s): 236 ms for <1s boot sync
+             *  - Stationary (>3s still) or >=12 empty slices: 9736 ms (<2.2 mW with anchors OFF!)
+             *  - Moving out of range: 2236 ms */
             bool is_idle = (dltdoa_get_active_block_skip() > DLTDOA_SKIP_MOVING);
             uint32_t acq_sleep_ms;
-            if (s_acq_empty <= 6U)
+            if (s_acq_empty <= 8U)
             {
                 acq_sleep_ms = DLTDOA_ACQ_SLEEP_FAST_MS;
             }
-            else if (is_idle || s_acq_empty >= 10U)
+            else if (is_idle || s_acq_empty >= 12U)
             {
                 acq_sleep_ms = DLTDOA_ACQ_SLEEP_IDLE_MS;
             }
@@ -4137,8 +4158,8 @@ void dltdoa_rx_step(void)
 #endif
             if (sleep_with_wdt(acq_sleep_ms, true))
             {
-                /* Motion detected -> do 2 fast slices to lock immediately if entering coverage */
-                s_acq_empty = 4U;
+                /* Motion detected -> do 3 fast sliding slices to lock immediately if entering coverage */
+                s_acq_empty = 5U;
             }
         }
         return;

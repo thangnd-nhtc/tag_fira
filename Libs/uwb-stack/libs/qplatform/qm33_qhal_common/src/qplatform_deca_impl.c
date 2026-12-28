@@ -23,14 +23,14 @@ void deca_usleep(unsigned long time_us)
 
 decaIrqStatus_t decamutexon(void)
 {
-	uint32_t irq_pin_value = qplatform_uwb_read_irq_pin_value();
-	if (irq_pin_value)
-		qplatform_uwb_interrupt_disable();
-	return irq_pin_value;
+	/* Single-task DWT access in tag_fira (dwt_isr is unused).
+	 * Must NOT call qplatform_uwb_interrupt_disable/enable here, otherwise
+	 * any DWT read while DW_IRQ (P1.01) is HIGH unregisters tag_fira's low-power
+	 * PORT wake handler and installs high-power dwt_isr()! */
+	return 0;
 }
 
 void decamutexoff(decaIrqStatus_t s)
 {
-	if (s)
-		qplatform_uwb_interrupt_enable();
+	(void)s;
 }
