@@ -27,8 +27,6 @@
 #include "tag_config.h"
 #include "uwb_config.h"
 #include "ble_stack.h"
-#include "beacon_frame.h"
-#include "uwb_frame.h"
 #include "wdt_timer.h"
 #include "button_led.h"
 #include "lis2de12_lib.h"
@@ -3765,9 +3763,6 @@ void dltdoa_rx_init(void)
     s_imu_available    = lis2_init_dltdoa();
     s_last_motion_tick = xTaskGetTickCount();
     s_last_acc_mg      = 0;
-
-    /* Stop passive BLE scan so SoftDevice radio won't preempt 2 ms UWB slots */
-    ble_scan_control(false);
 
     dltdoa_crypto_init(DLTDOA_SESSION_ID);
 

@@ -14,7 +14,8 @@ add_executable(${EXECUTABLE} ${PROJECT_COMMON}/src/main.c ${PROJECT_COMMON}/src/
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Select the applications to use
-set(USE_FIRA 1)
+# Pure FiRa 2.0 DL-TDoA Tag runs directly on dwt_uwbdriver (dltdoa_rx.c), no AppFira TWR/AoA needed
+set(USE_FIRA 0)
 set(USE_SOFTDEVICE 1)
 
 set(USE_BOARD_LIB ON)
