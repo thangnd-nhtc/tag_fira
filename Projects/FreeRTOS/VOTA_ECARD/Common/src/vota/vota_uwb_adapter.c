@@ -94,31 +94,28 @@ bool vota_uwb_ensure_awake(void)
         return true;
     }
 
-    /* Primary wake: hardware WAKEUP pin (P0.29) */
+    /* Primary wake: hardware WAKEUP pin (P0.29) + tickless CPU sleep during XTAL ramp */
     vota_uwb_wakeup_pin();
-    nrf_delay_ms(4);
+    Sleep(3);
     for (int i = 0; i < 6; i++)
     {
         if (dwt_checkidlerc() || vota_is_valid_dw_devid(dwt_readdevid()))
         {
             return true;
         }
-        nrf_delay_ms(1);
+        Sleep(1);
     }
 
-    /* Fallback wake: SPI CSN (P0.20) low pulse >= 400 us (DWT_WAKE_CSN) */
-    nrf_gpio_cfg_output(NRF_GPIO_PIN_MAP(0, 20));
-    nrf_gpio_pin_clear(NRF_GPIO_PIN_MAP(0, 20));
-    nrf_delay_us(500);
-    nrf_gpio_pin_set(NRF_GPIO_PIN_MAP(0, 20));
-    nrf_delay_ms(4);
-    for (int i = 0; i < 6; i++)
+    /* Retry WAKEUP pulse once before hard reset */
+    vota_uwb_wakeup_pin();
+    Sleep(4);
+    for (int i = 0; i < 4; i++)
     {
         if (dwt_checkidlerc() || vota_is_valid_dw_devid(dwt_readdevid()))
         {
             return true;
         }
-        nrf_delay_ms(1);
+        Sleep(1);
     }
 
     return false;

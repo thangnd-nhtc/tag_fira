@@ -109,7 +109,20 @@ Note: FREERTOS_TASKS_C_ADDITIONS_INIT macro is mandatory but might be empty. */
 /* Tickless Idle configuration. */
 #define configEXPECTED_IDLE_TIME_BEFORE_SLEEP 2
 
-/* Tickless idle/low power functionality. */
+/* Tickless idle/low power functionality (nRF52833 Errata 87 FPU IRQ pending clear before sd_app_evt_wait). */
+#if !(defined(__ASSEMBLY__) || defined(__ASSEMBLER__))
+#define configPRE_SLEEP_PROCESSING(xModifiableIdleTime)        \
+    do {                                                       \
+        (void)(xModifiableIdleTime);                           \
+        uint32_t fpscr_val = __get_FPSCR();                    \
+        if ((fpscr_val & 0x0000009FUL) != 0UL)                 \
+        {                                                      \
+            __set_FPSCR(fpscr_val & ~0x0000009FUL);            \
+            (void)__get_FPSCR();                               \
+        }                                                      \
+        NVIC_ClearPendingIRQ(FPU_IRQn);                        \
+    } while (0)
+#endif
 
 
 /* Define to trap errors during development. */

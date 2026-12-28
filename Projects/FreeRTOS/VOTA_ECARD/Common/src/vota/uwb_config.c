@@ -61,11 +61,14 @@ void uwb_config_init_no_sleep(void)
     dwt_configuretxrf(&txconfig_options_ch9);
     dwt_setrxantennadelay(RX_ANT_DLY);
     dwt_settxantennadelay(TX_ANT_DLY);
-    dwt_setlnapamode(DWT_LNA_ENABLE | DWT_PA_ENABLE);
+    dwt_setlnapamode(DWT_LNA_ENABLE);
 
-    /* Preserve DW3000 deep sleep config for inter-block power saving on Tag */
-    dwt_configuresleep(DWT_CONFIG | DWT_PGFCAL,
-                       DWT_PRES_SLEEP | DWT_WAKE_WUP | DWT_WAKE_CSN | DWT_SLP_EN);
+    /* Disable all QM33 IRQ masks & clear status so IRQ pin is 0V low before sleep */
+    dwt_setinterrupt(0xFFFFFFFFUL, 0xFFFFFFFFUL, DWT_DISABLE_INT);
+    dwt_writesysstatuslo(0xFFFFFFFFUL);
+    dwt_writesysstatushi(0xFFFFFFFFUL);
 
-    dwt_setinterrupt(DWT_INT_SPIRDY_BIT_MASK, 0, DWT_DISABLE_INT);
+    /* Wake ONLY via P0.29 WAKEUP pin (no DWT_WAKE_CSN so SPI pin parking never wakes QM33) */
+    dwt_configuresleep(DWT_CONFIG | DWT_LOADDGC | DWT_PGFCAL,
+                       DWT_PRES_SLEEP | DWT_WAKE_WUP | DWT_SLP_EN);
 }

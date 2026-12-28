@@ -32,6 +32,8 @@
 #include "wdt_timer.h"
 #include "button_led.h"
 #include "lis2de12_lib.h"
+#include "nrfx_gpiote.h"
+#include "qplatform.h"
 #include "SEGGER_RTT.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -39,6 +41,7 @@
 
 extern bool vota_uwb_ensure_awake(void);
 extern void reset_DWIC(void);
+extern void vota_main_task_wake(void);
 
 #define DLTDOA_LOG(...)  SEGGER_RTT_printf(0, __VA_ARGS__)
 #else
@@ -57,15 +60,18 @@ extern void reset_DWIC(void);
 #define DLTDOA_TS40_MASK        0x000000FFFFFFFFFFULL
 #define DLTDOA_TS40_MOD         0x0000010000000000ULL
 
-/* Phase 2 timing windows (ms) — supports 1-Zone (R0) and 3-Zone (R0/R1/R2 @ 0..50ms) */
+/* Phase 2 scheduled wake-up windows (ms) — Single-Round (~18 ms) & 3-Round Multi-Zone (~50 ms) */
 #ifndef DLTDOA_NUM_ROUNDS
-#define DLTDOA_NUM_ROUNDS       3U
+#define DLTDOA_NUM_ROUNDS            3U
 #endif
-#define DLTDOA_ACTIVE_WINDOW_MS 52U   /* Covers 3 Rounds x 20 ms (0..50 ms) + 2 ms margin */
-#define DLTDOA_WAKE_MARGIN_MS   10U   /* Covers QM33110 ~4 ms wake + ~3 ms cfg + 3 ms pre-Poll margin */
-#define DLTDOA_ACQUIRE_SLICE_MS 65U   /* Polling slice while unsynced */
-#define DLTDOA_ROUND_TAIL_MS    16U   /* Keep RX open >= 16 ms after Poll to guarantee Resp + Final */
-#define DLTDOA_MISS_RESYNC_MAX  4U    /* Consecutive missed blocks before ACQUIRE */
+#define DLTDOA_ACTIVE_WINDOW_MS      50U   /* Covers 3 Rounds x 20 ms (0..48 ms) + 2 ms margin */
+#define DLTDOA_SINGLE_ROUND_RX_MS    18U   /* Covers 1 Round: Poll(0) + Resp(2..14) + Final(<=16ms) + 2 ms */
+#define DLTDOA_SINGLE_ROUND_TAIL_MS  16U   /* Early-close RX 16 ms after Poll in single-round mode */
+#define DLTDOA_WAKE_HW_MS            4U    /* QM33110 3.4 ms tickless crystal wake + 0.4 ms AON restore */
+#define DLTDOA_PRE_POLL_SHORT_MS     3U    /* Pre-Poll RX guard after <= 1 s sleep */
+#define DLTDOA_PRE_POLL_LONG_MS      5U    /* Pre-Poll RX guard after >= 5 s sleep (+/-50 ppm LFCLK drift) */
+#define DLTDOA_ACQUIRE_SLICE_MS      58U   /* Polling slice while unsynced */
+#define DLTDOA_MISS_RESYNC_MAX       4U    /* Consecutive missed blocks before ACQUIRE */
 
 /* Fallback soft bounds (meters) used only before dynamic anchor bounds populate */
 #define DLTDOA_ROOM_MIN_X       (-2.00)
@@ -2288,7 +2294,7 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
                              double dt_s, bool is_stationary,
                              double *out_x, double *out_y)
 {
-    if (!kf->initialized || dt_s > 2.5)
+    if (!kf->initialized || (!is_stationary && dt_s > 6.0) || dt_s > 60.0)
     {
         kalman_2d_init(kf, meas_x, meas_y);
         *out_x = meas_x;
@@ -2537,9 +2543,9 @@ static bool                  s_has_cfo = false;
 static dltdoa_kalman_2d_t    s_kalman;
 static TickType_t            s_last_fix_tick = 0;
 
-/* LIS2DE12 HPF IMU ZUPT state (20 mg catches 2-axis 22 mg & 3-axis 27 mg smooth handheld walk,
- * while 0..16 mg stationary noise stays ZUPT; 900 ms holdoff bridges smooth footsteps) */
-#define DLTDOA_IMU_MOVE_THS_MG   20
+/* LIS2DE12 HPF IMU ZUPT state (48 mg = 3 LSB ignores +/-1..2 LSB stationary thermal noise on desk
+ * while P0.24 hardware INT1 wakes MCU in <1 ms on pickup/walk; 900 ms holdoff bridges footsteps) */
+#define DLTDOA_IMU_MOVE_THS_MG   48
 #define DLTDOA_IMU_ZUPT_HOLD_MS  900U
 static bool                  s_imu_available = false;
 static TickType_t            s_last_motion_tick = 0;
@@ -2554,6 +2560,9 @@ static uint8_t               s_ble_anchor_rr = 0;
 static uint32_t              s_rx_good_total = 0;
 static uint32_t              s_rx_err_total = 0;
 static uint32_t              s_fix_total = 0;
+static uint32_t              s_track_cycle_cnt = 0;
+static bool                  s_dw_sleeping = false;
+static bool                  s_dw_irq_armed = false;
 static TickType_t            s_led_last_hb_tick = 0;
 static uint32_t              s_led_pending_pulse_ms = 0;
 
@@ -2582,6 +2591,16 @@ static bool dltdoa_imu_poll_stationary(void)
     }
 
     TickType_t now = xTaskGetTickCount();
+    bool hold_expired = ((now - s_last_motion_tick) >= pdMS_TO_TICKS(DLTDOA_IMU_ZUPT_HOLD_MS));
+
+    /* Zero-I2C fast path (0 uA, 15 ns): while already stationary, if hardware latched INT1 pin (P0.24)
+     * is still LOW, zero >=48 mg motion occurred — skip powering up TWI1 completely! */
+    if (hold_expired && !lis2_has_motion_irq_pin())
+    {
+        s_last_acc_mg = 0;
+        return true;
+    }
+
     int16_t acc_mg = 0;
     bool latched = false;
     if (lis2_poll_motion_mg(&acc_mg, &latched))
@@ -2590,6 +2609,7 @@ static bool dltdoa_imu_poll_stationary(void)
         if (latched || acc_mg >= DLTDOA_IMU_MOVE_THS_MG)
         {
             s_last_motion_tick = now;
+            return false;
         }
     }
 
@@ -2686,14 +2706,20 @@ static bool anchor_cache_lookup(uint16_t mac, double *x_m, double *y_m, double *
 static void dltdoa_radio_apply_cfg(void)
 {
     dwt_forcetrxoff();
-    dwt_configure(&s_dltdoa_uwb_cfg);
+    (void)dwt_configure(&s_dltdoa_uwb_cfg);
     dwt_configciadiag(DW_CIA_DIAG_LOG_ALL);
     dwt_setrxantennadelay(RX_ANT_DLY);
     dwt_setlnapamode(DWT_LNA_ENABLE);
     dwt_configureframefilter(DWT_FF_DISABLE, 0);
     dwt_setpreambledetecttimeout(0);
     dwt_setrxtimeout(0);
-    dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
+
+    /* Ensure IRQ line is 0V low (SPIRDY disabled & cleared) and save full FiRa RX config to AON */
+    dwt_setinterrupt(0xFFFFFFFFUL, 0xFFFFFFFFUL, DWT_DISABLE_INT);
+    dwt_writesysstatuslo(0xFFFFFFFFUL);
+    dwt_writesysstatushi(0xFFFFFFFFUL);
+    dwt_configuresleep(DWT_CONFIG | DWT_LOADDGC | DWT_PGFCAL,
+                       DWT_PRES_SLEEP | DWT_WAKE_WUP | DWT_SLP_EN);
 }
 
 /**
@@ -2702,6 +2728,11 @@ static void dltdoa_radio_apply_cfg(void)
  */
 static bool dltdoa_uwb_recover(const char *reason)
 {
+    if (s_dw_sleeping)
+    {
+        qplatform_uwb_spi_set_fast_rate_freq();
+        s_dw_sleeping = false;
+    }
     if (vota_uwb_ensure_awake())
     {
         dltdoa_radio_apply_cfg();
@@ -2709,10 +2740,10 @@ static bool dltdoa_uwb_recover(const char *reason)
     }
     DLTDOA_LOG("[DLTDOA] UWB_RECOVER (%s): hard reset_DWIC()...\r\n", reason);
     reset_DWIC();
+    qplatform_uwb_spi_set_fast_rate_freq();
     (void)dwt_initialise(DWT_DW_INIT);
     if (vota_uwb_ensure_awake())
     {
-        dwt_configuresleep(DWT_CONFIG, DWT_PRES_SLEEP | DWT_WAKE_WUP | DWT_WAKE_CSN | DWT_SLP_EN);
         dltdoa_radio_apply_cfg();
         DLTDOA_LOG("[DLTDOA] UWB_RECOVER OK\r\n");
         return true;
@@ -2865,8 +2896,8 @@ static void ble_broadcast_anchor_next(void)
     beacon_frame_send.minor.low_byte  = (uint8_t)(a->mac & 0xFFU);
     beacon_frame_send.measured_rssi   = -60;
 
-    /* 3-event burst @ 20ms (~60ms total) saves ~40% BLE energy vs 5x22ms */
-    advertising_send_burst(&beacon_frame_send, 3U, 20U);
+    /* 2-event burst @ 25ms (6 packets across Ch37/38/39) saves 33% BLE TX energy */
+    advertising_send_burst(&beacon_frame_send, 2U, 25U);
 }
 
 static void ble_broadcast_fix(const dltdoa_fix_t *fix)
@@ -2879,7 +2910,7 @@ static void ble_broadcast_fix(const dltdoa_fix_t *fix)
     }
     s_last_ble_tx_tick = now;
 
-    /* Prioritize 4 Hz position stream: send anchor coord only once every 32 fixes (~8s) after initial 8 fixes */
+    /* Prioritize position stream: send anchor coord once every 32 fixes after initial 8 fixes */
     s_ble_tx_cnt++;
     if (s_ble_tx_cnt > 8U && (s_ble_tx_cnt % 32U) == 0U)
     {
@@ -2918,8 +2949,8 @@ static void ble_broadcast_fix(const dltdoa_fix_t *fix)
     beacon_frame_send.minor.low_byte  = (uint8_t)(fix->block_idx & 0xFFU);
     beacon_frame_send.measured_rssi  = -60;
 
-    /* 3-event burst @ 20ms (~60ms total) finishes well inside sleep window before DW3000 wake */
-    advertising_send_burst(&beacon_frame_send, 3U, 20U);
+    /* 2-event burst @ 25ms (6 packets across Ch37/38/39) finishes cleanly inside sleep window */
+    advertising_send_burst(&beacon_frame_send, 2U, 25U);
 #else
     (void)fix;
 #endif
@@ -2948,7 +2979,7 @@ typedef struct
     bool     has_final;
 } dltdoa_cand_fix_t;
 
-#define DLTDOA_MAX_ZONE_SLOTS  8U
+#define DLTDOA_MAX_ZONE_SLOTS  12U
 
 static dltdoa_cand_fix_t         s_block_best;
 static dltdoa_cand_fix_t         s_blk_cands[DLTDOA_MAX_ZONE_SLOTS];
@@ -2961,7 +2992,7 @@ static uint8_t                   s_cfo_win_cnt      = 0U;
 static uint8_t                   s_cfo_win_idx      = 0U;
 static dltdoa_pair_eq_t          s_blk_pairs[DLTDOA_MAX_BLK_PAIRS];
 static uint8_t                   s_blk_pair_cnt     = 0U;
-static uint8_t                   s_blk_round_mask   = 0U;
+static uint16_t                  s_blk_round_mask   = 0U;
 static uint16_t                  s_blk_uniq_macs[12];
 static double                    s_blk_uniq_x[12];
 static double                    s_blk_uniq_y[12];
@@ -3163,9 +3194,9 @@ static void round_evaluate_candidate(void)
             blk_add_uniq_anchor(s_round.meas[i].mac, s_round.meas[i].x_m, s_round.meas[i].y_m, obs_r);
             added_in_rr++;
         }
-        if (added_in_rr > 0U && s_round.round_idx < 8U)
+        if (added_in_rr > 0U && s_round.round_idx < DLTDOA_MAX_ZONE_SLOTS)
         {
-            s_blk_round_mask |= (uint8_t)(1U << s_round.round_idx);
+            s_blk_round_mask |= (uint16_t)(1U << s_round.round_idx);
             s_blk_dom_rr = s_round.round_idx;
         }
     }
@@ -3264,9 +3295,9 @@ static void round_finish_and_solve(void)
     /* PRIMARY PATH: Always-On N-Zone Joint Cauchy-IRLS Fusion (zero pre-filter lag, zero zone-lock hysteresis) */
     bool multi_zone_ok = false;
     uint8_t n_rounds_mask = 0U;
-    for (uint8_t b = 0U; b < 8U; b++)
+    for (uint8_t b = 0U; b < DLTDOA_MAX_ZONE_SLOTS; b++)
     {
-        if (s_blk_round_mask & (1U << b)) n_rounds_mask++;
+        if (s_blk_round_mask & (uint16_t)(1U << b)) n_rounds_mask++;
     }
     if (n_rounds_mask >= 2U && s_blk_pair_cnt >= 3U && s_blk_uniq_cnt >= 4U)
     {
@@ -3469,22 +3500,193 @@ static dltdoa_raw_frame_t s_cap_frames[DLTDOA_CAP_MAX_FRAMES];
 static uint8_t            s_cap_count = 0;
 static bool               s_got_block_poll = false;
 
-static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire)
+#define DLTDOA_DW_IRQ_PIN   NRF_GPIO_PIN_MAP(1, 1)  /* P1.01 QM33110 IRQ */
+#define DLTDOA_DW_CSN_PIN   NRF_GPIO_PIN_MAP(0, 20) /* P0.20 QM33110 SPICSN */
+#define DLTDOA_DW_SCK_PIN   NRF_GPIO_PIN_MAP(0, 19) /* P0.19 QM33110 SPICLK */
+#define DLTDOA_DW_MOSI_PIN  NRF_GPIO_PIN_MAP(0, 16) /* P0.16 QM33110 SPIMOSI */
+#define DLTDOA_DW_MISO_PIN  NRF_GPIO_PIN_MAP(0, 13) /* P0.13 QM33110 SPIMISO */
+#define DLTDOA_DW_RSTN_PIN  NRF_GPIO_PIN_MAP(0, 23) /* P0.23 QM33110 RSTn */
+
+static void dltdoa_dw_gpiote_handler(nrfx_gpiote_pin_t pin, nrf_gpiote_polarity_t action)
 {
-    TickType_t deadline      = xTaskGetTickCount() + pdMS_TO_TICKS(window_ms);
-    TickType_t first_rx_tick = 0;
+    (void)pin;
+    (void)action;
+    vota_main_task_wake();
+}
+
+static void dltdoa_dw_irq_arm(void)
+{
+    if (s_dw_irq_armed)
+    {
+        return;
+    }
+    if (!nrfx_gpiote_is_init())
+    {
+        (void)nrfx_gpiote_init();
+    }
+    /* Low-power PORT sense (hi_accuracy = false -> <0.1 uA, does NOT force 16 MHz HFINT ON!) */
+    nrfx_gpiote_in_config_t cfg = NRFX_GPIOTE_CONFIG_IN_SENSE_LOTOHI(false);
+    cfg.pull = NRF_GPIO_PIN_PULLDOWN;
+    if (nrfx_gpiote_in_init(DLTDOA_DW_IRQ_PIN, &cfg, dltdoa_dw_gpiote_handler) == NRFX_SUCCESS)
+    {
+        nrfx_gpiote_in_event_enable(DLTDOA_DW_IRQ_PIN, true);
+        s_dw_irq_armed = true;
+    }
+}
+
+static void dltdoa_dw_irq_disarm(void)
+{
+    if (s_dw_irq_armed)
+    {
+        nrfx_gpiote_in_event_disable(DLTDOA_DW_IRQ_PIN);
+        nrfx_gpiote_in_uninit(DLTDOA_DW_IRQ_PIN);
+        s_dw_irq_armed = false;
+    }
+    nrf_gpio_cfg_default(DLTDOA_DW_IRQ_PIN);
+}
+
+static void dltdoa_dw_enter_deepsleep(void)
+{
+    if (s_dw_sleeping)
+    {
+        return;
+    }
+
+    dltdoa_dw_irq_disarm();
+
+    /* 1. Stop radio & guarantee QM33 IRQ line is 0V LOW (SPIRDY/pending IRQ blocks sleep entry!) */
+    dwt_forcetrxoff();
+    dwt_setinterrupt(0xFFFFFFFFUL, 0xFFFFFFFFUL, DWT_DISABLE_INT);
+    dwt_writesysstatuslo(0xFFFFFFFFUL);
+    dwt_writesysstatushi(0xFFFFFFFFUL);
+
+    /* 2. Hold WAKEUP (P0.29) LOW and enter true DEEPSLEEP (~0.2 uA, wake ONLY via WAKEUP pin) */
+    nrf_gpio_pin_clear(WAKEUP_PIN);
+    nrf_gpio_cfg_output(WAKEUP_PIN);
+    dwt_configuresleep(DWT_CONFIG | DWT_LOADDGC | DWT_PGFCAL,
+                       DWT_PRES_SLEEP | DWT_WAKE_WUP | DWT_SLP_EN);
+    dwt_entersleep(DWT_DW_IDLE_RC);
+
+    /* 3. Allow 60 us for QM33 internal HIF->AON copy & VDDDIG power-down before parking SPI pins */
+    nrf_delay_us(60);
+
+    /* 4. Shut down NRF_SPIM3 & apply nRF52833 Errata 195 strobe (eliminates ~1.5-2 mA DMA clock) */
+    NRF_SPIM3->ENABLE = 0;
+    *(volatile uint32_t *)0x4002F004UL = 1UL;
+
+    /* 5. Park all QM33 pins in zero-leakage DEEPSLEEP state:
+     *    Overrides qplatform H0H1 3.3V drive on SCK/MOSI (which leaked into QM33 sleep pull-downs)
+     *    and disconnects MISO/IRQ/RSTN input buffers & pulls! */
+    nrf_gpio_pin_set(DLTDOA_DW_CSN_PIN);
+    nrf_gpio_cfg_output(DLTDOA_DW_CSN_PIN);
+    nrf_gpio_pin_clear(DLTDOA_DW_SCK_PIN);
+    nrf_gpio_cfg_output(DLTDOA_DW_SCK_PIN);
+    nrf_gpio_pin_clear(DLTDOA_DW_MOSI_PIN);
+    nrf_gpio_cfg_output(DLTDOA_DW_MOSI_PIN);
+    nrf_gpio_cfg_default(DLTDOA_DW_MISO_PIN);
+    nrf_gpio_cfg_default(DLTDOA_DW_IRQ_PIN);
+    nrf_gpio_cfg_default(DLTDOA_DW_RSTN_PIN);
+
+    s_dw_sleeping = true;
+}
+
+static bool dltdoa_dw_wakeup(void)
+{
+    if (!s_dw_sleeping)
+    {
+        return true;
+    }
+
+    /* 1. Pulse WAKEUP (P0.29) HIGH for 550 us to wake QM33110 from DEEPSLEEP */
+    nrf_gpio_cfg_output(WAKEUP_PIN);
+    nrf_gpio_pin_set(WAKEUP_PIN);
+    nrf_delay_us(550);
+    nrf_gpio_pin_clear(WAKEUP_PIN);
+
+    /* 2. Sleep CPU via FreeRTOS tickless RTC1 (0 mA CPU!) for 3 ms while QM33 38.4 MHz XTAL starts */
+    vTaskDelay(pdMS_TO_TICKS(3));
+
+    /* 3. Cleanly re-initialize SPIM3 @ 32 MHz (restores PSEL, NVIC, H0H1 fast drive, & CSN HIGH) */
+    qplatform_uwb_spi_set_fast_rate_freq();
+    s_dw_sleeping = false;
+
+    /* 4. Wait for IDLE_RC (up to 4 x 1 ms tickless sleeps if crystal needed extra stabilization) */
+    bool ready = false;
+    for (int i = 0; i < 4; i++)
+    {
+        if (dwt_checkidlerc())
+        {
+            ready = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    if (!ready)
+    {
+        return dltdoa_uwb_recover("wake_rc");
+    }
+
+    /* 5. Fast AON RX restore (< 0.4 ms: restores OTP IPS, locks PLL, & restores CIA/DGC without PGF recal) */
+    dwt_restore_common();
+    if (dwt_restore_txrx((uint8_t)DWT_RESTORE_RX_ONLY_MODE) != DWT_SUCCESS)
+    {
+        dltdoa_radio_apply_cfg();
+        return true;
+    }
+
+    dwt_configciadiag(DW_CIA_DIAG_LOG_ALL);
+    dwt_setlnapamode(DWT_LNA_ENABLE);
+    dwt_setinterrupt(0xFFFFFFFFUL, 0xFFFFFFFFUL, DWT_DISABLE_INT);
+    dwt_writesysstatuslo(0xFFFFFFFFUL);
+    dwt_writesysstatushi(0xFFFFFFFFUL);
+    return true;
+}
+
+static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_round_mode)
+{
+    if (!dltdoa_dw_wakeup())
+    {
+        return false;
+    }
+
+    TickType_t deadline   = xTaskGetTickCount() + pdMS_TO_TICKS(window_ms);
+    uint8_t    max_frames = single_round_mode ? 8U : 15U;
     s_cap_count      = 0;
     s_got_block_poll = false;
 
-    dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
+    (void)ulTaskNotifyTake(pdTRUE, 0);
+    dwt_writesysstatuslo(0xFFFFFFFFUL);
+    dwt_writesysstatushi(0xFFFFFFFFUL);
+    dwt_setinterrupt(DWT_INT_RXFCG_BIT_MASK | DLTDOA_RX_FATAL_ERR_MASK, 0U, DWT_ENABLE_INT_ONLY);
+    dltdoa_dw_irq_arm();
     dwt_rxenable(DWT_START_RX_IMMEDIATE);
 
     while ((int32_t)(deadline - xTaskGetTickCount()) > 0)
     {
+        /* Sleep CPU in sd_app_evt_wait() until QM33 asserts DW_IRQ (P1.01) or RX window expires!
+         * Saves ~12 mA CPU + 32 MHz SPI polling current and eliminates digital EMI into UWB LNA. */
+        if (s_dw_irq_armed && nrf_gpio_pin_read(DLTDOA_DW_IRQ_PIN) == 0UL)
+        {
+            int32_t rem_ticks = (int32_t)(deadline - xTaskGetTickCount());
+            if (rem_ticks <= 0)
+            {
+                break;
+            }
+            TickType_t wait_t = (rem_ticks > (int32_t)pdMS_TO_TICKS(30U))
+                                    ? pdMS_TO_TICKS(30U) : (TickType_t)rem_ticks;
+            (void)ulTaskNotifyTake(pdTRUE, wait_t);
+            if (nrf_gpio_pin_read(DLTDOA_DW_IRQ_PIN) == 0UL &&
+                (int32_t)(deadline - xTaskGetTickCount()) <= 0)
+            {
+                break;
+            }
+        }
+
         uint32_t status = dwt_readsysstatuslo();
         if (status == 0xFFFFFFFFU)
         {
-            /* SPI floating (DW3000 still asleep or brownout) -> break immediately for recovery */
+            /* SPI floating -> recover radio */
+            dltdoa_dw_irq_disarm();
             dltdoa_uwb_recover("spi_ff");
             break;
         }
@@ -3530,11 +3732,10 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire)
 
                 if (s_cap_count == 1U)
                 {
-                    first_rx_tick = rx_tick;
                     if (is_acquire)
                     {
                         /* Ensure ACQUIRE slice stays open long enough to hear all 3 Rounds (0..50 ms) */
-                        TickType_t block_end = rx_tick + pdMS_TO_TICKS(56U);
+                        TickType_t block_end = rx_tick + pdMS_TO_TICKS(54U);
                         if ((int32_t)(block_end - deadline) > 0)
                         {
                             deadline = block_end;
@@ -3542,9 +3743,10 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire)
                     }
                     else
                     {
-                        /* In TRACK mode, cap RX end at first_rx + 50 ms (all 3 Rounds 0..48 ms done)
-                         * so we immediately sleep + decrypt instead of idling */
-                        TickType_t fast_end = rx_tick + pdMS_TO_TICKS(50U);
+                        /* Single-Round mode closes 16 ms after Poll (~18 ms total RX vs 62 ms!);
+                         * Multi-Zone mode closes 48 ms after R0 Poll once R0..R2 finish. */
+                        uint32_t tail_ms = single_round_mode ? DLTDOA_SINGLE_ROUND_TAIL_MS : 48U;
+                        TickType_t fast_end = rx_tick + pdMS_TO_TICKS(tail_ms);
                         if ((int32_t)(deadline - fast_end) > 0)
                         {
                             deadline = fast_end;
@@ -3552,17 +3754,14 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire)
                     }
                 }
             }
-            (void)first_rx_tick;
 
-            /* Immediately re-arm RX (< 150 us turnaround) for next 2 ms slot — zero AES in RX loop */
+            /* Immediately clear IRQ status & re-arm RX (< 150 us turnaround) for next 2 ms slot */
             dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
-            dwt_rxenable(DWT_START_RX_IMMEDIATE);
-
-            if (s_cap_count >= 15U)
+            if (s_cap_count >= max_frames)
             {
-                /* Captured full 3 Rounds x 5 frames (Poll + 3 Resp + Final) */
                 break;
             }
+            dwt_rxenable(DWT_START_RX_IMMEDIATE);
         }
         else if (status & DLTDOA_RX_FATAL_ERR_MASK)
         {
@@ -3570,14 +3769,20 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire)
             dwt_writesysstatuslo(SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
             dwt_rxenable(DWT_START_RX_IMMEDIATE);
         }
-        else
+        else if (!s_dw_irq_armed)
         {
             dltdoa_feed_all_wdt();
-            taskYIELD();
+            vTaskDelay(1);
         }
     }
 
     dwt_forcetrxoff();
+    dltdoa_dw_irq_disarm();
+
+#if DLTDOA_SLEEP_ENABLE
+    /* Put QM33110 into 0.2 uA DEEPSLEEP IMMEDIATELY before offline AES decrypt & TDoA solver! */
+    dltdoa_dw_enter_deepsleep();
+#endif
 
     /* Offline fast AES-CCM* decrypt, block-wide RSSI prior, & per-Round TDoA candidate evaluation */
     bool       got_any_dtm        = false;
@@ -3697,6 +3902,7 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire)
             uint32_t off_ms = (uint32_t)dtm->round_idx * 20U + slot_in_rr * 2U;
             fallback_poll_tick = rx_tick - pdMS_TO_TICKS(off_ms);
         }
+
         round_add_dtm(dtm);
         if (dtm->msg_type == DLTDOA_MSG_FINAL)
         {
@@ -3726,101 +3932,84 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire)
     return got_any_dtm;
 }
 
-/* nRF52833 Errata 195: SPIM3 leaks ~1.5-2 mA after disable unless power-cycled via 0x4002F004.
- * Save & restore the 6 config registers around deep sleep so qhal SPIM3 keeps working cleanly. */
-typedef struct
-{
-    uint32_t psel_sck;
-    uint32_t psel_mosi;
-    uint32_t psel_miso;
-    uint32_t frequency;
-    uint32_t config;
-    uint32_t orc;
-    bool     saved;
-} spim3_regs_t;
-
-static spim3_regs_t s_spim3_ctx = {0};
-
-static void dltdoa_dw_enter_deepsleep(void)
-{
-    dwt_forcetrxoff();
-    /* True DEEPSLEEP (DWT_PRES_SLEEP=0 -> ~0.2 uA, wake via P0.29 WAKEUP pin or CSN) */
-    dwt_configuresleep(DWT_CONFIG, DWT_WAKE_WUP | DWT_WAKE_CSN | DWT_SLP_EN);
-    dwt_entersleep(DWT_DW_IDLE_RC);
-
-    /* Power-cycle NRF_SPIM3 per nRF52833 Errata 195 */
-    s_spim3_ctx.psel_sck  = NRF_SPIM3->PSEL.SCK;
-    s_spim3_ctx.psel_mosi = NRF_SPIM3->PSEL.MOSI;
-    s_spim3_ctx.psel_miso = NRF_SPIM3->PSEL.MISO;
-    s_spim3_ctx.frequency = NRF_SPIM3->FREQUENCY;
-    s_spim3_ctx.config    = NRF_SPIM3->CONFIG;
-    s_spim3_ctx.orc       = NRF_SPIM3->ORC;
-    s_spim3_ctx.saved     = true;
-
-    NRF_SPIM3->ENABLE = 0;
-    *(volatile uint32_t *)0x4002F004UL = 1UL;
-}
-
-static void dltdoa_spim3_restore(void)
-{
-    if (!s_spim3_ctx.saved)
-    {
-        return;
-    }
-    NRF_SPIM3->PSEL.SCK  = s_spim3_ctx.psel_sck;
-    NRF_SPIM3->PSEL.MOSI = s_spim3_ctx.psel_mosi;
-    NRF_SPIM3->PSEL.MISO = s_spim3_ctx.psel_miso;
-    NRF_SPIM3->FREQUENCY = s_spim3_ctx.frequency;
-    NRF_SPIM3->CONFIG    = s_spim3_ctx.config;
-    NRF_SPIM3->ORC       = s_spim3_ctx.orc;
-    s_spim3_ctx.saved    = false;
-}
-
 static bool sleep_with_wdt(uint32_t sleep_ms, bool wake_on_motion)
 {
-    uint32_t rem = sleep_ms;
+    if (sleep_ms == 0U)
+    {
+        return false;
+    }
+
+    TickType_t end_tick = xTaskGetTickCount() + pdMS_TO_TICKS(sleep_ms);
     bool woke_early = false;
-    uint32_t imu_accum_ms = 0U;
 
 #if DLTDOA_LED_ENABLE
-    if (s_led_pending_pulse_ms > 0U && rem >= 10U)
+    if (s_led_pending_pulse_ms > 0U && sleep_ms >= 10U)
     {
-        uint32_t pulse = (rem > s_led_pending_pulse_ms) ? s_led_pending_pulse_ms : rem;
+        uint32_t pulse = (sleep_ms > s_led_pending_pulse_ms) ? s_led_pending_pulse_ms : sleep_ms;
         s_led_pending_pulse_ms = 0U;
         LED1_OFF();
         LED2_ON();
         vTaskDelay(pdMS_TO_TICKS(pulse));
         LED2_OFF();
         dltdoa_feed_all_wdt();
-        rem -= pulse;
     }
 #endif
-    while (rem > 0U)
-    {
-        uint32_t chunk = (rem > 250U) ? 250U : rem;
-        vTaskDelay(pdMS_TO_TICKS(chunk));
-        dltdoa_feed_all_wdt();
-        rem -= chunk;
-        imu_accum_ms += chunk;
 
-        /* Poll IMU every 500 ms during long stationary sleeps (2s / 4s) for wake-on-motion */
-        if (wake_on_motion && s_imu_available && rem > 150U && imu_accum_ms >= 500U)
+    /* Clear stale notifications; if LIS2 INT1 (P0.24) already latched HIGH, wake immediately */
+    (void)ulTaskNotifyTake(pdTRUE, 0);
+    if (wake_on_motion && s_imu_available && lis2_has_motion_irq_pin())
+    {
+        int16_t acc_mg = 0;
+        bool latched = false;
+        if (lis2_poll_motion_mg(&acc_mg, &latched) && (latched || acc_mg >= DLTDOA_IMU_MOVE_THS_MG))
         {
-            imu_accum_ms = 0U;
-            int16_t acc_mg = 0;
-            bool latched = false;
-            if (lis2_poll_motion_mg(&acc_mg, &latched))
+            s_last_acc_mg      = acc_mg;
+            s_last_motion_tick = xTaskGetTickCount();
+            return true;
+        }
+    }
+
+    /* Uninterrupted single-shot RTC1 tickless sleep up to 10 s per chunk (30 s WDT -> 3x margin).
+     * Zero 250 ms timer slicing, zero 500 ms I2C polling — wakes in <1 ms on P0.24 PORT interrupt! */
+    for (;;)
+    {
+        int32_t rem_ticks = (int32_t)(end_tick - xTaskGetTickCount());
+        if (rem_ticks <= 0)
+        {
+            break;
+        }
+
+        TickType_t max_wdt_ticks = pdMS_TO_TICKS(10000U);
+        TickType_t wait_ticks    = ((TickType_t)rem_ticks > max_wdt_ticks)
+                                       ? max_wdt_ticks : (TickType_t)rem_ticks;
+
+        if (wake_on_motion && s_imu_available)
+        {
+            uint32_t notified = ulTaskNotifyTake(pdTRUE, wait_ticks);
+            dltdoa_feed_all_wdt();
+            if (notified > 0U || lis2_has_motion_irq_pin())
             {
-                s_last_acc_mg = acc_mg;
-                if (latched || acc_mg >= DLTDOA_IMU_MOVE_THS_MG)
+                int16_t acc_mg = 0;
+                bool latched = false;
+                if (lis2_poll_motion_mg(&acc_mg, &latched))
                 {
-                    s_last_motion_tick = xTaskGetTickCount();
-                    woke_early = true;
-                    break;
+                    s_last_acc_mg = acc_mg;
+                    if (latched || acc_mg >= DLTDOA_IMU_MOVE_THS_MG)
+                    {
+                        s_last_motion_tick = xTaskGetTickCount();
+                        woke_early = true;
+                        break;
+                    }
                 }
             }
         }
+        else
+        {
+            vTaskDelay(wait_ticks);
+            dltdoa_feed_all_wdt();
+        }
     }
+
     return woke_early;
 }
 
@@ -3846,18 +4035,21 @@ void dltdoa_rx_init(void)
     s_dyn_min_y        = DLTDOA_ROOM_MIN_Y;
     s_dyn_max_y        = DLTDOA_ROOM_MAX_Y;
     kalman_2d_reset(&s_kalman);
-    s_last_fix_tick    = 0;
-    s_miss_count       = 0;
-    s_dump_count       = 0;
+    s_last_fix_tick        = 0;
+    s_miss_count           = 0;
+    s_dump_count           = 0;
     s_rx_good_total        = 0;
     s_rx_err_total         = 0;
     s_fix_total            = 0;
+    s_track_cycle_cnt      = 0;
+    s_dw_sleeping          = false;
+    s_dw_irq_armed         = false;
     s_led_last_hb_tick     = xTaskGetTickCount();
     s_led_pending_pulse_ms = 0U;
     LED1_OFF();
     LED2_OFF();
 
-    /* Initialize LIS2DE12 HPF accelerometer for Kalman ZUPT & adaptive sleep */
+    /* Initialize 4 uA LIS2DE12 HPF accelerometer + P0.24 hardware wake-on-motion */
     s_imu_available    = lis2_init_dltdoa();
     s_last_motion_tick = xTaskGetTickCount();
     s_last_acc_mg      = 0;
@@ -3870,15 +4062,15 @@ void dltdoa_rx_init(void)
         return;
     }
 
-    dwt_configuresleep(DWT_CONFIG, DWT_PRES_SLEEP | DWT_WAKE_WUP | DWT_WAKE_CSN | DWT_SLP_EN);
     dltdoa_radio_apply_cfg();
 
-    DLTDOA_LOG("[DLTDOA] INIT OK: Ch%u Code=%u SFD=%u SP1 SID=0x%08lX AdaptiveSkip=%u/%u/%u Sleep=%u BLE=%u(+%ddBm) IMU=%s\r\n",
+    DLTDOA_LOG("[DLTDOA] INIT OK (v%u): Ch%u Code=%u SFD=%u SP1 SID=0x%08lX SchedSkip=%u/%u/%u Sleep=%u BLE=%u(+%ddBm) IMU=%s\r\n",
+               (unsigned)FIRMWARE_VERSION,
                (unsigned)DLTDOA_CHANNEL, (unsigned)DLTDOA_PREAMBLE_CODE, (unsigned)DLTDOA_SFD_ID,
                (unsigned long)DLTDOA_SESSION_ID,
                (unsigned)DLTDOA_SKIP_MOVING, (unsigned)DLTDOA_SKIP_IDLE, (unsigned)DLTDOA_SKIP_DEEP_IDLE,
                (unsigned)DLTDOA_SLEEP_ENABLE, (unsigned)DLTDOA_BLE_TX_ENABLE,
-               (int)BLE_ADV_TX_POWER_DBM, s_imu_available ? "LIS2DE12" : "NONE");
+               (int)BLE_ADV_TX_POWER_DBM, s_imu_available ? "LIS2DE12+IRQ" : "NONE");
 }
 
 void dltdoa_rx_step(void)
@@ -3889,7 +4081,7 @@ void dltdoa_rx_step(void)
     if (s_sched_state == DLTDOA_STATE_ACQUIRE)
     {
         static uint8_t s_acq_empty = 0;
-        if (poll_rx_window_ms(DLTDOA_ACQUIRE_SLICE_MS, true))
+        if (poll_rx_window_ms(DLTDOA_ACQUIRE_SLICE_MS, true, false))
         {
             s_acq_empty = 0;
             if (s_block_best.valid || s_round.has_poll || s_got_block_poll)
@@ -3897,83 +4089,127 @@ void dltdoa_rx_step(void)
                 round_finish_and_solve();
                 round_reset();
                 block_best_reset();
-                s_miss_count  = 0;
-                s_sched_state = DLTDOA_STATE_TRACK;
-                DLTDOA_LOG("[DLTDOA] SYNC LOCKED -> TRACK mode (adaptive skip=%u)\r\n",
-                           (unsigned)dltdoa_get_active_block_skip());
+                s_miss_count      = 0;
+                s_track_cycle_cnt = 0;
+                s_sched_state     = DLTDOA_STATE_TRACK;
+                DLTDOA_LOG("[DLTDOA] SYNC LOCKED -> Scheduled TRACK (skip=%u zone=%u)\r\n",
+                           (unsigned)dltdoa_get_active_block_skip(),
+                           (unsigned)s_locked_zone_rr);
             }
         }
         else
         {
-            s_acq_empty++;
+            if (s_acq_empty < 250U)
+            {
+                s_acq_empty++;
+            }
             static TickType_t s_hb_tick = 0;
             TickType_t now = xTaskGetTickCount();
-            if ((now - s_hb_tick) >= pdMS_TO_TICKS(4000U))
+            if ((now - s_hb_tick) >= pdMS_TO_TICKS(10000U))
             {
                 s_hb_tick = now;
-                DLTDOA_LOG("[DLTDOA] ACQUIRE... rx_ok=%lu rx_err=%lu\r\n",
+                DLTDOA_LOG("[DLTDOA] ACQUIRE (sleep backoff #%u)... rx_ok=%lu rx_err=%lu\r\n",
+                           (unsigned)s_acq_empty,
                            (unsigned long)s_rx_good_total, (unsigned long)s_rx_err_total);
-                s_led_pending_pulse_ms = 12U;
             }
 
-            /* Sleep DW3000 between ACQUIRE slices so missing anchors don't burn 100% RX (~220 mW) */
+            /* Progressive ACQUIRE sleep backoff (poll_rx_window_ms already placed QM33 in DEEPSLEEP!):
+             *  - First 6 slices (~3s): 440 ms for <1s boot sync
+             *  - Stationary (>3s still) or >=10 empty slices: 9940 ms (<2.2 mW with anchors OFF!)
+             *  - Moving out of range: 2440 ms */
             bool is_idle = (dltdoa_get_active_block_skip() > DLTDOA_SKIP_MOVING);
-            uint32_t acq_sleep_ms = is_idle ? DLTDOA_ACQ_SLEEP_IDLE_MS : DLTDOA_ACQ_SLEEP_MOVE_MS;
+            uint32_t acq_sleep_ms;
+            if (s_acq_empty <= 6U)
+            {
+                acq_sleep_ms = DLTDOA_ACQ_SLEEP_FAST_MS;
+            }
+            else if (is_idle || s_acq_empty >= 10U)
+            {
+                acq_sleep_ms = DLTDOA_ACQ_SLEEP_IDLE_MS;
+            }
+            else
+            {
+                acq_sleep_ms = DLTDOA_ACQ_SLEEP_MOVE_MS;
+            }
+
 #if DLTDOA_SLEEP_ENABLE
             dltdoa_dw_enter_deepsleep();
-            (void)sleep_with_wdt(acq_sleep_ms, is_idle);
-            dltdoa_spim3_restore();
-            dltdoa_uwb_recover("acq_wake");
-#else
-            (void)sleep_with_wdt(acq_sleep_ms, is_idle);
 #endif
-            if (s_acq_empty >= 20U)
+            if (sleep_with_wdt(acq_sleep_ms, true))
             {
-                s_acq_empty = 0;
+                /* Motion detected -> do 2 fast slices to lock immediately if entering coverage */
+                s_acq_empty = 4U;
             }
         }
         return;
     }
 
-    /* --- Phase 2: Adaptive Synchronized Block TRACK Mode --- */
+    /* --- Phase 2: Precision Round-Scheduled Wake-Up TRACK Mode --- */
     uint32_t active_skip = dltdoa_get_active_block_skip();
     uint32_t period_ms   = (1U + active_skip) * DLTDOA_BLOCK_DURATION_MS;
-    TickType_t target_wake = s_last_poll_tick + pdMS_TO_TICKS(period_ms - DLTDOA_WAKE_MARGIN_MS);
-    TickType_t now = xTaskGetTickCount();
+    s_track_cycle_cnt++;
 
-    if ((int32_t)(target_wake - now) > (int32_t)pdMS_TO_TICKS(8U))
+    /* Target ONLY the locked Round (~18 ms RX instead of 62 ms!) on 100% of stationary heartbeats
+     * and 5-of-6 moving fixes; open full 50 ms Multi-Zone scan every 6th moving fix (or on weak fix/miss)
+     * so N-Zone Cauchy-IRLS seamlessly hands off across rooms! */
+    bool use_single_round = (s_locked_zone_rr < DLTDOA_MAX_ZONE_SLOTS) &&
+                            (s_miss_count == 0U) &&
+                            s_last_fix.valid &&
+                            (s_last_fix.anchor_count >= 3U) &&
+                            (s_last_fix.rms_m <= 0.45) &&
+                            ((active_skip > DLTDOA_SKIP_MOVING) || ((s_track_cycle_cnt % 6U) != 0U));
+
+    uint32_t rr_offset_ms   = use_single_round ? ((uint32_t)s_locked_zone_rr * 20U) : 0U;
+    uint32_t pre_poll_ms    = (period_ms >= 5000U) ? DLTDOA_PRE_POLL_LONG_MS : DLTDOA_PRE_POLL_SHORT_MS;
+    uint32_t wake_lead_ms   = DLTDOA_WAKE_HW_MS + pre_poll_ms;
+
+    TickType_t target_block0 = s_last_poll_tick + pdMS_TO_TICKS(period_ms);
+    TickType_t target_wake   = target_block0 + pdMS_TO_TICKS(rr_offset_ms) - pdMS_TO_TICKS(wake_lead_ms);
+    TickType_t now           = xTaskGetTickCount();
+
+#if DLTDOA_SLEEP_ENABLE
+    dltdoa_dw_enter_deepsleep();
+#endif
+
+    int32_t wait_ticks = (int32_t)(target_wake - now);
+    if (wait_ticks > (int32_t)pdMS_TO_TICKS(2U))
     {
-        uint32_t sleep_ms = (uint32_t)((target_wake - now) * portTICK_PERIOD_MS);
-        if (sleep_ms > period_ms)
+        uint32_t sleep_ms = (uint32_t)wait_ticks * (uint32_t)portTICK_PERIOD_MS;
+        uint32_t max_sleep = period_ms + rr_offset_ms;
+        if (sleep_ms > max_sleep)
         {
-            sleep_ms = period_ms - DLTDOA_WAKE_MARGIN_MS;
+            sleep_ms = (period_ms > wake_lead_ms) ? (period_ms - wake_lead_ms) : 0U;
         }
         bool wake_on_motion = (active_skip > DLTDOA_SKIP_MOVING);
-#if DLTDOA_SLEEP_ENABLE
-        dltdoa_dw_enter_deepsleep();
-        bool woke_early = sleep_with_wdt(sleep_ms, wake_on_motion);
+        bool woke_early     = sleep_with_wdt(sleep_ms, wake_on_motion);
         if (woke_early)
         {
-            /* Align wake cleanly to the next 250 ms superframe boundary after motion */
+            /* Hardware P0.24 woke MCU on motion! Align precisely to the very next 250 ms block's Round */
+            pre_poll_ms  = DLTDOA_PRE_POLL_SHORT_MS;
+            wake_lead_ms = DLTDOA_WAKE_HW_MS + pre_poll_ms;
+
             TickType_t wnow = xTaskGetTickCount();
-            uint32_t elapsed_ms = (uint32_t)((wnow - s_last_poll_tick) * portTICK_PERIOD_MS);
-            uint32_t next_blk_ms = ((elapsed_ms / DLTDOA_BLOCK_DURATION_MS) + 1U) * DLTDOA_BLOCK_DURATION_MS;
-            if (next_blk_ms > elapsed_ms + DLTDOA_WAKE_MARGIN_MS + 5U)
+            uint32_t elapsed_ms   = (uint32_t)((wnow - s_last_poll_tick) * portTICK_PERIOD_MS);
+            uint32_t next_blk_idx = (elapsed_ms / DLTDOA_BLOCK_DURATION_MS) + 1U;
+            uint32_t target_ms    = next_blk_idx * DLTDOA_BLOCK_DURATION_MS + rr_offset_ms;
+            if (target_ms <= (elapsed_ms + wake_lead_ms + 2U))
             {
-                uint32_t rem_align = next_blk_ms - elapsed_ms - DLTDOA_WAKE_MARGIN_MS;
+                next_blk_idx++;
+                target_ms = next_blk_idx * DLTDOA_BLOCK_DURATION_MS + rr_offset_ms;
+            }
+            target_block0 = s_last_poll_tick + pdMS_TO_TICKS(next_blk_idx * DLTDOA_BLOCK_DURATION_MS);
+            uint32_t rem_align = target_ms - elapsed_ms - wake_lead_ms;
+            if (rem_align > 1U && rem_align <= (DLTDOA_BLOCK_DURATION_MS + rr_offset_ms))
+            {
                 (void)sleep_with_wdt(rem_align, false);
             }
         }
-        dltdoa_spim3_restore();
-        dltdoa_uwb_recover("post_sleep");
-#else
-        (void)sleep_with_wdt(sleep_ms, wake_on_motion);
-#endif
     }
 
     round_reset();
     block_best_reset();
-    bool got = poll_rx_window_ms(DLTDOA_ACTIVE_WINDOW_MS + DLTDOA_WAKE_MARGIN_MS, false);
+    uint32_t rx_body_ms = use_single_round ? DLTDOA_SINGLE_ROUND_RX_MS : DLTDOA_ACTIVE_WINDOW_MS;
+    bool got = poll_rx_window_ms(pre_poll_ms + rx_body_ms, false, use_single_round);
 
     if (got && (s_block_best.valid || s_round.has_poll || s_got_block_poll))
     {
@@ -3983,14 +4219,8 @@ void dltdoa_rx_step(void)
     else
     {
         s_miss_count++;
-        /* Advance synthetic poll tick to keep phase-aligned on next block */
-        s_last_poll_tick += pdMS_TO_TICKS(period_ms);
-        TickType_t miss_now = xTaskGetTickCount();
-        if ((miss_now - s_led_last_hb_tick) >= pdMS_TO_TICKS(4000U))
-        {
-            s_led_last_hb_tick     = miss_now;
-            s_led_pending_pulse_ms = 12U;
-        }
+        /* Advance synthetic block0 tick to exact scheduled block so next wake stays phase-locked */
+        s_last_poll_tick = target_block0;
         if (s_miss_count >= DLTDOA_MISS_RESYNC_MAX)
         {
             DLTDOA_LOG("[DLTDOA] SYNC LOST (%u misses) -> ACQUIRE\r\n", s_miss_count);

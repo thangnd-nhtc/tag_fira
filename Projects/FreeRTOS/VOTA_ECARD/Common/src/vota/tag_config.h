@@ -5,28 +5,30 @@
  * Pure FiRa 2.0 DL-TDoA Passive RX Tag (ISP3080 / QM33110 + nRF52833)
  * ========================================================================= */
 
-#define FIRMWARE_VERSION            3U
+#define FIRMWARE_VERSION            4U
 
-/* Adaptive Motion-Driven Duty Cycle (block = 250 ms):
- *  - MOVING      : skip = 1 -> 2.0 Hz (500 ms)   [~18-22 mW]
- *  - IDLE (>4s)  : skip = 7 -> 0.5 Hz (2000 ms)  [~5-6 mW]
- *  - DEEP (>20s) : skip = 15-> 0.25 Hz (4000 ms) [~2.5-3.5 mW]
- *  IMU (LIS2DE12) wakes immediately on motion (< 200 ms latency). */
-#define DLTDOA_BLOCK_SKIP           1U
-#define DLTDOA_SKIP_MOVING          1U
-#define DLTDOA_SKIP_IDLE            7U
-#define DLTDOA_SKIP_DEEP_IDLE       15U
-#define DLTDOA_IDLE_ENTER_MS        4000U
-#define DLTDOA_DEEP_IDLE_ENTER_MS   20000U
+/* Precision Scheduled Round Wake-Up Duty Cycle (block = 250 ms):
+ *  - MOVING      : skip = 3  -> 1.00 Hz (1000 ms, ~18 ms single-round RX) [~6.0 mW -> >6.4 days 24/7 continuous walk]
+ *  - IDLE (>3s)  : skip = 19 -> 0.20 Hz (5000 ms, ~18 ms single-round RX) [~1.0 mW -> ~38 days]
+ *  - DEEP (>15s) : skip = 59 -> 0.067 Hz (15000 ms heartbeat)             [~0.45 mW -> 80+ days]
+ *  Hardware LIS2DE12 INT1 (P0.24) wakes instantly (< 1 ms -> next 250 ms block) on motion!
+ *  Typical mixed shift (8h moving + 16h stationary): ~2.3 mW (~16+ days on 300 mAh). */
+#define DLTDOA_BLOCK_SKIP           3U
+#define DLTDOA_SKIP_MOVING          3U
+#define DLTDOA_SKIP_IDLE            19U
+#define DLTDOA_SKIP_DEEP_IDLE       59U
+#define DLTDOA_IDLE_ENTER_MS        3000U
+#define DLTDOA_DEEP_IDLE_ENTER_MS   15000U
 
-/* ACQUIRE mode sleep between 65 ms listen slices (prevents 100% RX battery drain) */
-#define DLTDOA_ACQ_SLEEP_MOVE_MS    435U   /* ~13% RX duty while moving without anchor */
-#define DLTDOA_ACQ_SLEEP_IDLE_MS    1935U  /* ~3%  RX duty while stationary without anchor */
+/* ACQUIRE mode progressive sleep backoff when Anchors are powered OFF / out of range */
+#define DLTDOA_ACQ_SLEEP_FAST_MS    440U   /* First 6 slices (~3s) on boot for <1s fast lock */
+#define DLTDOA_ACQ_SLEEP_MOVE_MS    2440U  /* Moving out of coverage (~2.4% duty) */
+#define DLTDOA_ACQ_SLEEP_IDLE_MS    9940U  /* Stationary without anchors (~0.6% duty, <2.2 mW) */
 
-/* 1 = DW3000 deep sleep + FreeRTOS sleep between blocks */
+/* 1 = QM33110 true DEEPSLEEP (0.2 uA) + RTC1 tickless scheduled wake between rounds */
 #define DLTDOA_SLEEP_ENABLE         1
 
-/* 1 = broadcast solved (x,y) & anchor list via non-connectable BLE adv */
+/* 1 = broadcast solved (x,y) & anchor list via 2-event non-connectable BLE burst */
 #define DLTDOA_BLE_TX_ENABLE        1
 
 /* 0 = keep LED1 & LED2 completely OFF (0 uA LED draw) */

@@ -9,7 +9,7 @@
 #include "nrf_sdh_freertos.h"
 #include "HAL_error.h"
 #include "HAL_cpu.h"
-#include "persistent_time.h"
+#include "nrf_gpio.h"
 #include "qos.h"
 #include "SEGGER_RTT.h"
 
@@ -150,7 +150,21 @@ int main(void)
         ;
 
     nrfx_nvmc_icache_enable();
-    persistent_time_init(0);
+
+    /* Park unused VOTA_ECARD PCB GPIOs (UART/Button/Charger/Buzzer) in disconnected 0 uA state */
+    static const uint8_t s_unused_pins[] = {
+        3U,  /* P0.03 CHG_STAT */
+        4U,  /* P0.04 EN_UART */
+        11U, /* P0.11 BUTTON */
+        12U, /* P0.12 BUZZER */
+        14U, /* P0.14 UART_TX */
+        21U, /* P0.21 UART_RX */
+        22U  /* P0.22 CHG_5V_DET */
+    };
+    for (uint32_t i = 0U; i < (sizeof(s_unused_pins) / sizeof(s_unused_pins[0])); i++)
+    {
+        nrf_gpio_cfg_default(s_unused_pins[i]);
+    }
 
     uint32_t rr = NRF_POWER->RESETREAS;
     NRF_POWER->RESETREAS = 0xFFFFFFFFU;

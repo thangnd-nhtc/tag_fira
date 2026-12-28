@@ -53,7 +53,7 @@ target_compile_definitions(
 # GPIO
 target_compile_definitions(
   ProjectDefinition PUBLIC GPIOTE_ENABLED=1 NRFX_GPIOTE_ENABLED=0 NRFX_GPIOTE_CONFIG_IRQ_PRIORITY=6
-                           GPIOTE_CONFIG_NUM_OF_LOW_POWER_EVENTS=1
+                           GPIOTE_CONFIG_NUM_OF_LOW_POWER_EVENTS=4
 )
 
 # CLOCK

@@ -15,4 +15,9 @@ bool lis2_init_dltdoa(void);
  */
 bool lis2_poll_motion_mg(int16_t *acc_mag_mg_out, bool *int_latched_out);
 
+/**
+ * @brief Zero-I2C (0 uA, 15 ns) hardware check of LIS2DE12 INT1 pin (P0.24) & PORT IRQ latch.
+ */
+bool lis2_has_motion_irq_pin(void);
+
 #endif /* LIS2DE12_LIB_H__ */
