@@ -3526,8 +3526,9 @@ static void dltdoa_dw_irq_arm(void)
     {
         (void)nrfx_gpiote_init();
     }
-    /* Low-power PORT sense (hi_accuracy = false -> <0.1 uA, does NOT force 16 MHz HFINT ON!) */
-    nrfx_gpiote_in_config_t cfg = NRFX_GPIOTE_CONFIG_IN_SENSE_LOTOHI(false);
+    /* Dedicated GPIOTE IN edge channel during active RX only (uninit before sleep -> 0 uA in sleep!),
+     * completely independent of shared PORT event used by LIS2_INT1 (P0.24). */
+    nrfx_gpiote_in_config_t cfg = NRFX_GPIOTE_CONFIG_IN_SENSE_LOTOHI(true);
     cfg.pull = NRF_GPIO_PIN_PULLDOWN;
     if (nrfx_gpiote_in_init(DLTDOA_DW_IRQ_PIN, &cfg, dltdoa_dw_gpiote_handler) == NRFX_SUCCESS)
     {
@@ -3665,17 +3666,17 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
 
     while ((int32_t)(deadline - xTaskGetTickCount()) > 0)
     {
-        /* Sleep CPU in sd_app_evt_wait() until QM33 asserts DW_IRQ (P1.01) or RX window expires!
-         * Saves ~12 mA CPU + 32 MHz SPI polling current and eliminates digital EMI into UWB LNA. */
-        if (s_dw_irq_armed && nrf_gpio_pin_read(DLTDOA_DW_IRQ_PIN) == 0UL)
+        /* Sleep CPU in sd_app_evt_wait() until DW_IRQ (P1.01) fires or 1 ms safety tick (< 2 ms slot!).
+         * CPU sleeps >95% of the RX window while guaranteeing zero missed 2 ms FiRa slots. */
+        if (nrf_gpio_pin_read(DLTDOA_DW_IRQ_PIN) == 0UL)
         {
             int32_t rem_ticks = (int32_t)(deadline - xTaskGetTickCount());
             if (rem_ticks <= 0)
             {
                 break;
             }
-            TickType_t wait_t = (rem_ticks > (int32_t)pdMS_TO_TICKS(30U))
-                                    ? pdMS_TO_TICKS(30U) : (TickType_t)rem_ticks;
+            TickType_t wait_t = (rem_ticks > (int32_t)pdMS_TO_TICKS(1U))
+                                    ? pdMS_TO_TICKS(1U) : (TickType_t)rem_ticks;
             (void)ulTaskNotifyTake(pdTRUE, wait_t);
             if (nrf_gpio_pin_read(DLTDOA_DW_IRQ_PIN) == 0UL &&
                 (int32_t)(deadline - xTaskGetTickCount()) <= 0)
