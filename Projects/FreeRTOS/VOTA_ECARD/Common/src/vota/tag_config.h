@@ -5,22 +5,35 @@
  * Pure FiRa 2.0 DL-TDoA Passive RX Tag (ISP3080 / QM33110 + nRF52833)
  * ========================================================================= */
 
-#define FIRMWARE_VERSION            4U
+#define FIRMWARE_VERSION            5U
 
-/* Precision Scheduled Round Wake-Up Duty Cycle (block = 250 ms):
- *  - MOVING      : skip = 3  -> 1.00 Hz (1000 ms, ~18 ms single-round RX) [~6.0 mW -> >6.4 days 24/7 continuous walk]
- *  - IDLE (>3s)  : skip = 19 -> 0.20 Hz (5000 ms, ~18 ms single-round RX) [~1.0 mW -> ~38 days]
- *  - DEEP (>15s) : skip = 59 -> 0.067 Hz (15000 ms heartbeat)             [~0.45 mW -> 80+ days]
- *  Hardware LIS2DE12 INT1 (P0.24) wakes instantly (< 1 ms -> next 250 ms block) on motion!
- *  Typical mixed shift (8h moving + 16h stationary): ~2.3 mW (~16+ days on 300 mAh). */
-#define DLTDOA_BLOCK_SKIP           3U
-#define DLTDOA_SKIP_MOVING          3U
+/* Ultra-Low-Power 4.0 Hz FiRa 2.0 DL-TDoA Tag Architecture (ISP3080 / QM33110 + LIS2DE12):
+ *  - MOVING         : skip = 0 -> 4.00 Hz (250 ms) Full 3-Round FUSE + Slot-by-Slot Delayed RX
+ *                     (~10 ms RX instead of 53 ms -> ~3.5-4.0 mA @ 4 Hz!) + HW FPU float solver (<2 ms!)
+ *  - STATIONARY >4s : Settle-Before-Sleep (3 clean fixes median), then UWB OFF (0.2 uA DEEPSLEEP),
+ *                     BLE keeps broadcasting settled (x,y) every 2.5 s (~0.000-0.001 A -> 100+ days!).
+ *  - MOTION WAKE    : Hardware LIS2DE12 INT1 (P0.24) wakes in <1 ms -> instant <0.25 s first fix! */
+#define DLTDOA_BLOCK_SKIP           0U
+#define DLTDOA_SKIP_MOVING          0U
 #define DLTDOA_SKIP_IDLE            19U
 #define DLTDOA_SKIP_DEEP_IDLE       59U
-#define DLTDOA_IDLE_ENTER_MS        3000U
+#define DLTDOA_IDLE_ENTER_MS        4000U  /* Min stationary duration before UWB OFF */
+#define DLTDOA_IDLE_FORCE_MS        8000U  /* Safety cap: force UWB OFF after 8 s even in noisy corner */
+#define DLTDOA_STAT_SETTLE_MIN      3U     /* Require 3 consecutive clean fixes (<=30cm RMS, >=4 anc) before UWB OFF */
 #define DLTDOA_DEEP_IDLE_ENTER_MS   15000U
+#define DLTDOA_STAT_BLE_HB_MS       2500U  /* Re-broadcast settled (x,y) over BLE every 2.5 s while still */
+#define DLTDOA_STAT_UWB_CHECK_MS    60000U /* Periodic UWB sanity re-settle every 60 s while still */
 
-/* ACQUIRE mode progressive sleep backoff (chosen so slice(65ms)+wake(5ms)+sleep shifts +56ms mod 250ms,
+/* QM33110 Hardware Slot-by-Slot Delayed RX (dwt_setdelayedtrxtime + dwt_setrxtimeout):
+ * Opens RX only ~0.45 ms per 2.000 ms FiRa slot instead of continuous 50 ms (~5x less RX airtime!) */
+#define DLTDOA_SLOT_DELAYED_RX      1
+
+/* QM33110 Hardware SNIFF Mode: disabled (FiRa BPRF PLEN_64 = 65.1 us is too short for SNIFF). */
+#define DLTDOA_SNIFF_ENABLE         0
+#define DLTDOA_SNIFF_ON_PAC         1U
+#define DLTDOA_SNIFF_OFF_US         24U
+
+/* ACQUIRE mode progressive sleep backoff (chosen so slice(65ms)+wake(8ms)+sleep shifts +56ms mod 250ms,
  * sweeping 100% of the 250 ms block in <=5 slices with zero modulo-250 blind spots!) */
 #define DLTDOA_ACQ_SLEEP_FAST_MS    236U   /* First 8 slices (~2.4s) on boot for <1s fast lock */
 #define DLTDOA_ACQ_SLEEP_MOVE_MS    2236U  /* Moving out of coverage (~2.8% duty, +56ms phase shift) */
@@ -29,7 +42,7 @@
 /* 1 = QM33110 true DEEPSLEEP (0.2 uA) + RTC1 tickless scheduled wake between rounds */
 #define DLTDOA_SLEEP_ENABLE         1
 
-/* 1 = broadcast solved (x,y) & anchor list via 2-event non-connectable BLE burst */
+/* 1 = broadcast solved (x,y) & anchor list via non-connectable BLE burst */
 #define DLTDOA_BLE_TX_ENABLE        1
 
 /* 0 = keep LED1 & LED2 completely OFF (0 uA LED draw) */

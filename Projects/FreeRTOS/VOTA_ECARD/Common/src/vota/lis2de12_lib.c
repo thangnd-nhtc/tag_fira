@@ -32,7 +32,7 @@ extern void vota_main_task_wake(void);
 #define REG_INT1_DUR        0x33U
 
 #define CTRL_REG0_VAL       0x90U /* SDO_PU_DISC=1: disconnect internal SA0 pull-up (saves ~150 uA on SA0=GND!) */
-#define CTRL_REG1_VAL       0x3FU /* 25 Hz Low-Power (4 uA), X/Y/Z enabled */
+#define CTRL_REG1_VAL       0x4FU /* 50 Hz Low-Power (~6 uA, 20 ms sample), X/Y/Z enabled */
 #define CTRL_REG4_VAL       0x80U /* BDU=1, +/-2g full-scale (~15.6 mg/LSB) */
 
 static const nrf_drv_twi_t s_twi = NRF_DRV_TWI_INSTANCE(I2C_INSTANCE);
@@ -138,9 +138,9 @@ bool lis2_init_dltdoa(void)
 
     /* Disconnect internal SA0 pull-up (SA0 tied to GND for 0x18 -> saves ~150 uA continuously) */
     (void)i2c_write(CTRL_REG0, CTRL_REG0_VAL);
-    /* 25 Hz Low-Power (4 uA), X/Y/Z enabled */
+    /* 50 Hz Low-Power (~6 uA, 20 ms sample), X/Y/Z enabled */
     (void)i2c_write(CTRL_REG1, CTRL_REG1_VAL);
-    /* Normal HPF (~0.5 Hz cutoff) routed to BOTH OUT_XYZ (FDS=1) and INT1 (HP_IA1=1) */
+    /* Normal HPF (~1.0 Hz cutoff @ 50 Hz) routed to BOTH OUT_XYZ (FDS=1) and INT1 (HP_IA1=1) */
     (void)i2c_write(CTRL_REG2, 0x29U);
     /* BDU=1, +/-2g full-scale (~15.6 mg/LSB in 8-bit LP mode) */
     (void)i2c_write(CTRL_REG4, CTRL_REG4_VAL);
@@ -148,9 +148,10 @@ bool lis2_init_dltdoa(void)
     (void)i2c_write(CTRL_REG3, 0x40U);
     /* Latch INT1_SRC & INT1 pin HIGH until read so motion during multi-second sleep is never missed */
     (void)i2c_write(CTRL_REG5, 0x08U);
-    /* 0x03 * 16 mg = 48 mg + 1 sample (40 ms @ 25 Hz): immune to 16-32 mg desk noise, instant on walk/pickup */
-    (void)i2c_write(REG_INT1_THS, 0x03U);
-    (void)i2c_write(REG_INT1_DUR, 0x01U);
+    /* >0x02 * 16 mg (>32 mg => >=3 LSB = 47 mg) + 0x00 duration (1 sample = 20 ms @ 50 Hz):
+     * immune to <=32 mg desk noise, 4x faster (<20 ms) instant wake on gentle walk/pickup! */
+    (void)i2c_write(REG_INT1_THS, 0x02U);
+    (void)i2c_write(REG_INT1_DUR, 0x00U);
     /* High-event on any axis (XH | YH | ZH) */
     (void)i2c_write(REG_INT1_CFG, 0x2AU);
 
@@ -176,9 +177,33 @@ bool lis2_init_dltdoa(void)
             s_lis2_gpiote_ready = true;
         }
     }
+    else
+    {
+        nrfx_gpiote_in_event_enable(LIS2_INT1_PIN, true);
+    }
 
     s_lis2_dltdoa_ready = true;
     return true;
+}
+
+void lis2_enter_deepsleep(void)
+{
+    s_lis2_dltdoa_ready = false;
+    s_lis2_irq_fired    = false;
+
+    if (s_lis2_gpiote_ready)
+    {
+        nrfx_gpiote_in_event_disable(LIS2_INT1_PIN);
+    }
+    nrf_gpio_cfg_default(LIS2_INT1_PIN);
+
+    /* Disconnect I2C pull-ups BEFORE cutting ACCEL_EN so 3.3V cannot leak into LIS2 ESD diodes */
+    nrf_gpio_cfg_default(PIN_SCL);
+    nrf_gpio_cfg_default(PIN_SDA);
+
+    /* Cut power rail to LIS2DE12 (0.0 uA IMU current & zero motion wake during Airplane Deep Sleep) */
+    nrf_gpio_cfg_output(ACCEL_EN);
+    nrf_gpio_pin_clear(ACCEL_EN);
 }
 
 bool lis2_has_motion_irq_pin(void)

@@ -20,4 +20,9 @@ bool lis2_poll_motion_mg(int16_t *acc_mag_mg_out, bool *int_latched_out);
  */
 bool lis2_has_motion_irq_pin(void);
 
+/**
+ * @brief Shut down LIS2DE12 completely (0.0 uA) and disable P0.24 wake-on-motion for Airplane Deep Sleep.
+ */
+void lis2_enter_deepsleep(void);
+
 #endif /* LIS2DE12_LIB_H__ */

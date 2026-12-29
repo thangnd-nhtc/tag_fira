@@ -19,6 +19,7 @@
 #include "vota/ble_stack.h"
 #include "vota/button_led.h"
 #include "vota/wdt_timer.h"
+#include "vota/tag_hw_ui.h"
 #include "vota/dltdoa_rx.h"
 
 #include "reporter.h"
@@ -123,6 +124,7 @@ static void tag_main_task(void *pvParameters)
     get_mac_id_from_chip(ID_MAC_FRAME);
 
     wdt_init();
+    tag_hw_ui_init();
     vTaskDelay(pdMS_TO_TICKS(50));
 
     dltdoa_rx_init();
@@ -151,15 +153,14 @@ int main(void)
 
     nrfx_nvmc_icache_enable();
 
-    /* Park unused VOTA_ECARD PCB GPIOs (UART/Button/Charger/Buzzer) in disconnected 0 uA state */
+    /* Park unused VOTA_ECARD PCB GPIOs (UART/CHG_STAT/Buzzer) in disconnected 0 uA state.
+     * P0.11 (BUTTON) and P0.22 (CHG_5V_DET) are managed by tag_hw_ui via 0 uA PORT sense. */
     static const uint8_t s_unused_pins[] = {
         3U,  /* P0.03 CHG_STAT */
         4U,  /* P0.04 EN_UART */
-        11U, /* P0.11 BUTTON */
         12U, /* P0.12 BUZZER */
         14U, /* P0.14 UART_TX */
-        21U, /* P0.21 UART_RX */
-        22U  /* P0.22 CHG_5V_DET */
+        21U  /* P0.21 UART_RX */
     };
     for (uint32_t i = 0U; i < (sizeof(s_unused_pins) / sizeof(s_unused_pins[0])); i++)
     {

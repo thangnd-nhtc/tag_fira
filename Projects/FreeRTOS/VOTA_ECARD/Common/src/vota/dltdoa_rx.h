@@ -61,10 +61,10 @@ extern "C" {
 #endif
 
 #ifndef DLTDOA_VERBOSE_DUMP
-#define DLTDOA_VERBOSE_DUMP        1            /* Dump hex of first frames to RTT */
+#define DLTDOA_VERBOSE_DUMP        0            /* 0 = disable boot hex dump RTT stall */
 #endif
 
-#define DLTDOA_MAX_ANCHORS         8U
+#define DLTDOA_MAX_ANCHORS         10U          /* 1 Poll + up to 8 Responders per Round */
 #define DLTDOA_BLE_CMD_ID_POS      0xD1U        /* Custom cmd_id: Tag 2D position fix */
 #define DLTDOA_BLE_CMD_ID_ANCHOR   0xD2U        /* Custom cmd_id: Live FiRa anchor coords */
 

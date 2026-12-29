@@ -8,8 +8,10 @@ add_library(vota STATIC
     wdt_timer.c
     ble_stack.c
     lis2de12_lib.c
+    tag_hw_ui.c
     dltdoa_rx.c
     ${VOTA_SDK}/components/ble/common/ble_advdata.c
+    ${VOTA_SDK}/modules/nrfx/drivers/src/nrfx_saadc.c
     ${VOTA_SDK}/modules/nrfx/drivers/src/nrfx_twim.c
     ${VOTA_SDK}/modules/nrfx/drivers/src/nrfx_twi.c
     ${VOTA_SDK}/integration/nrfx/legacy/nrf_drv_twi.c

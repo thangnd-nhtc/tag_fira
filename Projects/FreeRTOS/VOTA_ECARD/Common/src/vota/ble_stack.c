@@ -81,22 +81,29 @@ void advertising_init(void)
     }
 }
 
-void advertising_send_burst(beacon_frame_t *m_beacon_packet, uint8_t max_evts, uint16_t interval_ms)
+static void advertising_send_manuf_raw(const uint8_t *manuf_payload,
+                                       uint16_t       manuf_len,
+                                       uint8_t        max_evts,
+                                       uint16_t       interval_ms)
 {
     ble_advdata_t            advdata;
     ble_advdata_manuf_data_t manuf_specific_data;
     ble_gap_adv_params_t     burst_params;
     uint8_t                  flags = BLE_GAP_ADV_FLAG_BR_EDR_NOT_SUPPORTED;
 
+    if (manuf_payload == NULL || manuf_len == 0U) return;
     if (interval_ms < 20U) interval_ms = 20U;
     if (max_evts == 0U)    max_evts = 1U;
 
     memset(&advdata, 0, sizeof(advdata));
-    (void)sd_ble_gap_adv_stop(m_adv_handle);
+    if (m_adv_handle != BLE_GAP_ADV_SET_HANDLE_NOT_SET)
+    {
+        (void)sd_ble_gap_adv_stop(m_adv_handle);
+    }
 
     manuf_specific_data.company_identifier = APP_COMPANY_IDENTIFIER;
-    manuf_specific_data.data.p_data        = ((uint8_t *)m_beacon_packet) + 2;
-    manuf_specific_data.data.size          = sizeof(beacon_frame_t) - 2;
+    manuf_specific_data.data.p_data        = (uint8_t *)(uintptr_t)manuf_payload;
+    manuf_specific_data.data.size          = manuf_len;
 
     advdata.name_type             = BLE_ADVDATA_NO_NAME;
     advdata.flags                 = flags;
@@ -135,4 +142,59 @@ void advertising_send_burst(beacon_frame_t *m_beacon_packet, uint8_t max_evts, u
     {
         vota_printf("[BLE_BURST] adv_cfg err=0x%X\n", (unsigned int)err);
     }
+}
+
+void advertising_stop(void)
+{
+    if (m_adv_handle != BLE_GAP_ADV_SET_HANDLE_NOT_SET)
+    {
+        (void)sd_ble_gap_adv_stop(m_adv_handle);
+    }
+}
+
+void ble_get_hw_mac_msb(uint8_t out_mac[6])
+{
+    if (out_mac == NULL) return;
+
+    ble_gap_addr_t gap_addr;
+    memset(&gap_addr, 0, sizeof(gap_addr));
+    if (sd_ble_gap_addr_get(&gap_addr) != NRF_SUCCESS)
+    {
+        uint32_t d0 = NRF_FICR->DEVICEADDR[0];
+        uint32_t d1 = NRF_FICR->DEVICEADDR[1];
+        gap_addr.addr[0] = (uint8_t)(d0 & 0xFFU);
+        gap_addr.addr[1] = (uint8_t)((d0 >> 8) & 0xFFU);
+        gap_addr.addr[2] = (uint8_t)((d0 >> 16) & 0xFFU);
+        gap_addr.addr[3] = (uint8_t)((d0 >> 24) & 0xFFU);
+        gap_addr.addr[4] = (uint8_t)(d1 & 0xFFU);
+        gap_addr.addr[5] = (uint8_t)(((d1 >> 8) & 0xFFU) | 0xC0U);
+    }
+
+    /* Standard BLE human-readable MSB-first order: AA:BB:CC:DD:EE:FF */
+    out_mac[0] = gap_addr.addr[5];
+    out_mac[1] = gap_addr.addr[4];
+    out_mac[2] = gap_addr.addr[3];
+    out_mac[3] = gap_addr.addr[2];
+    out_mac[4] = gap_addr.addr[1];
+    out_mac[5] = gap_addr.addr[0];
+}
+
+void advertising_send_burst(beacon_frame_t *m_beacon_packet, uint8_t max_evts, uint16_t interval_ms)
+{
+    if (m_beacon_packet == NULL) return;
+    advertising_send_manuf_raw(((const uint8_t *)m_beacon_packet) + 2U,
+                               (uint16_t)(sizeof(beacon_frame_t) - 2U),
+                               max_evts,
+                               interval_ms);
+}
+
+void advertising_send_d3_burst(const tag_ble_d3_frame_t *pkt, uint8_t max_evts, uint16_t interval_ms)
+{
+    _Static_assert(sizeof(tag_ble_d3_frame_t) == 25U,
+                   "tag_ble_d3_frame_t must be 25 bytes (2B company ID + 23B payload)");
+    if (pkt == NULL) return;
+    advertising_send_manuf_raw(((const uint8_t *)pkt) + 2U,
+                               (uint16_t)(sizeof(tag_ble_d3_frame_t) - 2U),
+                               max_evts,
+                               interval_ms);
 }
