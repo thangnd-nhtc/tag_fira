@@ -61,11 +61,13 @@ extern void vota_main_task_wake(void);
 #define DLTDOA_TS40_MASK        0x000000FFFFFFFFFFULL
 #define DLTDOA_TS40_MOD         0x0000010000000000ULL
 
-/* Phase 2 scheduled wake-up windows (ms) — Single-Round (~18 ms) & 3-Round Multi-Zone (~52 ms) */
+/* Phase 2 scheduled wake-up windows (ms) — Adaptive Multi-Round R0..R11 (60..236 ms) */
 #ifndef DLTDOA_NUM_ROUNDS
-#define DLTDOA_NUM_ROUNDS            3U
+#define DLTDOA_NUM_ROUNDS            12U
 #endif
-#define DLTDOA_ACTIVE_WINDOW_MS      60U   /* Covers 3 Rounds x 20 ms (0..60 ms, up to 8 Resp + Final at 58 ms) */
+#define DLTDOA_MIN_ACTIVE_ROUNDS     3U    /* Minimum 3 Rounds (60 ms) even in small offices */
+#define DLTDOA_MAX_ACTIVE_WINDOW_MS  236U  /* Covers up to 12 Rounds x 20 ms (R0..R11 within 250 ms block) */
+#define DLTDOA_DISCOVERY_PERIOD_BLKS 8U    /* Full 12-Round discovery scan every 8 blocks (2.0 s @ 4 Hz) */
 #define DLTDOA_SINGLE_ROUND_RX_MS    19U   /* Covers 1 Round: Poll(0) + Resp(2..16) + Final(<=18ms) + margin */
 #define DLTDOA_SINGLE_ROUND_TAIL_MS  18U   /* Early-close RX 18 ms after Poll in single-round mode */
 #define DLTDOA_WAKE_HW_MS            8U    /* QM33110 wake (~3.6ms XTAL + slow-SPI restore + PLL lock + margin) */
@@ -1870,15 +1872,68 @@ typedef struct
     uint8_t  round_idx;
 } dltdoa_pair_eq_t;
 
-#define DLTDOA_MAX_BLK_PAIRS   24U
+#define DLTDOA_MAX_BLK_PAIRS   48U
 #define DLTDOA_TOP_LOCAL_PAIRS 14U
 
-/* Always-On N-Zone Joint Asymmetric Cauchy-IRLS 2D solver + Intra-Block Motion Deskew + 2x2 GDOP Covariance:
- * Ported 1:1 with iOS DLTDOASolver.solveMultiRound2D & Android DltdoaLmSolver.solveMultiRound2D:
- * - Within-round (poll_r, resp_i) pairs across active Rounds within +/-4 rounds (+/-80 ms) of strongest Round.
- * - O(1) Top-14 local RSSI/First-Path window (-12 dB) + soft exponential weights (zero zone hysteresis).
- * - Asymmetric NLOS Cauchy M-estimator (c=0.22m on weaker NLOS tail, 0.28/0.35m on LOS) + Motion Deskew.
- * - Exports 2x2 geometric covariance R_geom for directional coupled 2D EKF filtering. */
+/* Interior partition wall geometry for the 9.75 m x 13.75 m Office + WC floorplan (1:1 Android/iOS).
+ * Automatically activates ONLY when deployed anchor coordinates fit this floorplan. */
+typedef struct
+{
+    float x1, y1, x2, y2;
+} dltdoa_wall_seg_t;
+
+#define DLTDOA_WALL_MX(rx) ((float)((((double)(rx) - 48.5) / 445.0) * 9.75))
+#define DLTDOA_WALL_MY(ry) ((float)((1.0 - (((double)(ry) - 33.5) / 635.5)) * 13.75))
+
+static const dltdoa_wall_seg_t s_office_walls[12] = {
+    /* Top-left inner room partition & doorway */
+    { DLTDOA_WALL_MX(297.0), DLTDOA_WALL_MY(33.5),  DLTDOA_WALL_MX(297.0), DLTDOA_WALL_MY(130.0) },
+    { DLTDOA_WALL_MX(272.0), DLTDOA_WALL_MY(130.0), DLTDOA_WALL_MX(297.0), DLTDOA_WALL_MY(130.0) },
+    { DLTDOA_WALL_MX(272.0), DLTDOA_WALL_MY(170.0), DLTDOA_WALL_MX(272.0), DLTDOA_WALL_MY(220.5) },
+    { DLTDOA_WALL_MX(48.5),  DLTDOA_WALL_MY(220.5), DLTDOA_WALL_MX(272.0), DLTDOA_WALL_MY(220.5) },
+    /* Middle-left WC / utility room brick walls */
+    { DLTDOA_WALL_MX(48.5),  DLTDOA_WALL_MY(294.5), DLTDOA_WALL_MX(257.5), DLTDOA_WALL_MY(294.5) },
+    { DLTDOA_WALL_MX(257.5), DLTDOA_WALL_MY(294.5), DLTDOA_WALL_MX(257.5), DLTDOA_WALL_MY(457.5) },
+    { DLTDOA_WALL_MX(207.2), DLTDOA_WALL_MY(457.5), DLTDOA_WALL_MX(257.5), DLTDOA_WALL_MY(457.5) },
+    { DLTDOA_WALL_MX(207.2), DLTDOA_WALL_MY(426.0), DLTDOA_WALL_MX(207.2), DLTDOA_WALL_MY(457.5) },
+    { DLTDOA_WALL_MX(48.5),  DLTDOA_WALL_MY(426.0), DLTDOA_WALL_MX(207.2), DLTDOA_WALL_MY(426.0) },
+    /* Bottom-right quiet room partitions */
+    { DLTDOA_WALL_MX(346.8), DLTDOA_WALL_MY(500.8), DLTDOA_WALL_MX(346.8), DLTDOA_WALL_MY(669.0) },
+    { DLTDOA_WALL_MX(346.8), DLTDOA_WALL_MY(500.8), DLTDOA_WALL_MX(493.5), DLTDOA_WALL_MY(500.8) },
+    { DLTDOA_WALL_MX(346.8), DLTDOA_WALL_MY(589.0), DLTDOA_WALL_MX(493.5), DLTDOA_WALL_MY(589.0) },
+};
+
+static bool office_wall_map_applicable(double min_x, double max_x, double min_y, double max_y)
+{
+    return (min_x >= -0.35 && max_x <= 10.15 && min_y >= -0.35 && max_y <= 14.15);
+}
+
+static uint8_t office_wall_count_crossings(float px, float py, float ax, float ay)
+{
+    float rdx = ax - px;
+    float rdy = ay - py;
+    if ((rdx * rdx + rdy * rdy) < 0.09f) return 0U;
+    uint8_t hits = 0U;
+    for (uint8_t i = 0U; i < 12U; i++)
+    {
+        float sdx   = s_office_walls[i].x2 - s_office_walls[i].x1;
+        float sdy   = s_office_walls[i].y2 - s_office_walls[i].y1;
+        float denom = rdx * sdy - rdy * sdx;
+        if (fabsf(denom) <= 1e-7f) continue;
+        float qpx   = s_office_walls[i].x1 - px;
+        float qpy   = s_office_walls[i].y1 - py;
+        float t_ray = (qpx * sdy - qpy * sdx) / denom;
+        float u_wal = (qpx * rdy - qpy * rdx) / denom;
+        if (t_ray >= 0.06f && t_ray <= 0.94f && u_wal >= 0.0f && u_wal <= 1.0f)
+        {
+            hits++;
+        }
+    }
+    return hits;
+}
+
+/* Always-On N-Zone Joint Asymmetric Cauchy-IRLS 2.5D solver + Intra-Block Motion Deskew +
+ * Soft-Prior 2.5D Adaptive Z-Height MAP polish + Stage-2 Wall NLOS Down-Weighting + 2x2 GDOP Covariance. */
 static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *all_pairs, uint8_t n_all,
                                       double tag_z_m,
                                       double rssi_prior_x, double rssi_prior_y, bool has_rssi_pr,
@@ -1988,7 +2043,7 @@ static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *all_pairs, uint8_t
     double raw_w[DLTDOA_TOP_LOCAL_PAIRS];
     double norm_w[DLTDOA_TOP_LOCAL_PAIRS];
     double sum_w = 0.0;
-    double amin_x = 1e9, amax_x = -1e9, amin_y = 1e9, amax_y = -1e9;
+    double amin_x = 1e9, amax_x = -1e9, amin_y = 1e9, amax_y = -1e9, amin_z = 1e9;
     double lw_sum = 0.0, lx_sum = 0.0, ly_sum = 0.0;
     double sum_rssi = 0.0;
     for (uint8_t k = 0U; k < n_sel; k++)
@@ -2010,6 +2065,8 @@ static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *all_pairs, uint8_t
         if (eq->ref_y > amax_y) amax_y = eq->ref_y;
         if (eq->obs_y < amin_y) amin_y = eq->obs_y;
         if (eq->obs_y > amax_y) amax_y = eq->obs_y;
+        if (eq->ref_z < amin_z) amin_z = eq->ref_z;
+        if (eq->obs_z < amin_z) amin_z = eq->obs_z;
     }
     if (sum_w <= 1e-6) return false;
     double nscale = (double)n_sel / sum_w;
@@ -2037,12 +2094,14 @@ static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *all_pairs, uint8_t
         prior_w = 0.02;
     }
 
-    /* Hardware 32-bit FPU float Joint Multi-Round Asymmetric Cauchy-IRLS + Motion Deskew */
+    /* Hardware 32-bit FPU float Joint Multi-Round Asymmetric Cauchy-IRLS + 2.5D Adaptive Z + Motion Deskew */
     const float f_w2      = (float)(prior_w * prior_w);
     const float f_huber_d = 0.45f;
     const float f_bmin_x  = (float)b_min_x, f_bmax_x = (float)b_max_x;
     const float f_bmin_y  = (float)b_min_y, f_bmax_y = (float)b_max_y;
     const float f_px      = (float)prior_x, f_py     = (float)prior_y;
+    const float f_tag_z   = (float)tag_z_m;
+    const float f_amin_z  = (float)amin_z;
 
     float f_dvx = 0.0f, f_dvy = 0.0f;
     if (has_vel && isfinite(vel_x) && isfinite(vel_y))
@@ -2061,22 +2120,25 @@ static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *all_pairs, uint8_t
         }
     }
 
-    float p_rx0[24], p_ry0[24], p_dz0[24], p_rxi[24], p_ryi[24], p_dzi[24], p_dd[24], p_nw[24];
+    float p_rx0[24], p_ry0[24], p_rz0[24], p_rxi[24], p_ryi[24], p_rzi[24], p_dd[24], p_nw[24];
     float p_dt[24], p_cneg2[24], p_cpos2[24];
     for (uint8_t k = 0U; k < n_sel; k++)
     {
         const dltdoa_pair_eq_t *eq = &all_pairs[sel_idx[k]];
         p_rx0[k] = (float)eq->ref_x;
         p_ry0[k] = (float)eq->ref_y;
-        p_dz0[k] = (float)(tag_z_m - eq->ref_z);
+        p_rz0[k] = (float)eq->ref_z;
         p_rxi[k] = (float)eq->obs_x;
         p_ryi[k] = (float)eq->obs_y;
-        p_dzi[k] = (float)(tag_z_m - eq->obs_z);
+        p_rzi[k] = (float)eq->obs_z;
         p_dd[k]  = (float)eq->dd_m;
         p_nw[k]  = (float)norm_w[k];
         float dt_k = (float)((int)eq->round_idx - (int)best_rr) * 0.020f;
         p_dt[k]    = clamp_f(dt_k, -0.085f, 0.085f);
 
+        /* Asymmetric NLOS Cauchy scales (with res = p_dd - (ri - r0)):
+         * - Obs NLOS excess path => p_dd too large => res > 0 => apply c_neg (0.22 m)
+         * - Poll NLOS excess path => p_dd too small => res < 0 => apply c_pos (0.22 m) */
         float base_c = (eq->eff_rssi_dbm <= max_rssi - 7.0) ? 0.28f : 0.35f;
         float c_neg  = (eq->obs_rssi_dbm <= eq->poll_rssi_dbm - 5.0) ? 0.22f : base_c;
         float c_pos  = (eq->poll_rssi_dbm <= eq->obs_rssi_dbm - 5.0) ? 0.22f : base_c;
@@ -2084,13 +2146,13 @@ static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *all_pairs, uint8_t
         p_cpos2[k]   = c_pos * c_pos;
     }
 
-    /* Order seeds with warm-start guess FIRST so converged tracking finishes in 1 seed (<1.5 ms!) */
-    float seeds[5][2];
+    /* Full multi-start seeds (matches Android/iOS 1:1 — NEVER early-exit on seed 0 local minimum!) */
+    float seeds[7][2];
     uint8_t n_seeds = 0U;
+    seeds[n_seeds][0] = (float)local_cx; seeds[n_seeds][1] = (float)local_cy; n_seeds++;
     if (has_guess)   { seeds[n_seeds][0] = (float)guess_x;      seeds[n_seeds][1] = (float)guess_y;      n_seeds++; }
     if (has_rssi_pr) { seeds[n_seeds][0] = (float)rssi_prior_x; seeds[n_seeds][1] = (float)rssi_prior_y; n_seeds++; }
-    seeds[n_seeds][0] = (float)local_cx; seeds[n_seeds][1] = (float)local_cy; n_seeds++;
-    for (uint8_t k = 0U; k < n_sel && n_seeds < 5U; k++)
+    for (uint8_t k = 0U; k < n_sel && n_seeds < 7U; k++)
     {
         seeds[n_seeds][0] = 0.5f * (p_rx0[k] + p_rxi[k]);
         seeds[n_seeds][1] = 0.5f * (p_ry0[k] + p_ryi[k]);
@@ -2098,173 +2160,311 @@ static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *all_pairs, uint8_t
     }
 
     bool    have_best    = false;
-    float   best_x       = (float)local_cx, best_y = (float)local_cy;
+    float   best_x       = (float)local_cx, best_y = (float)local_cy, best_z = f_tag_z;
     float   best_rms     = 1e30f, best_obj = 1e30f;
     float   best_h00     = 0.0f, best_h01 = 0.0f, best_h11 = 0.0f;
     uint8_t best_inliers = 0U;
 
-    for (uint8_t s = 0U; s < n_seeds; s++)
+    /* Stage 0 = multi-start global search; Stage 1 = optional Stage-2 OfficeWallMap NLOS polish */
+    for (uint8_t stage = 0U; stage < 2U; stage++)
     {
-        float x = clamp_f(seeds[s][0], f_bmin_x, f_bmax_x);
-        float y = clamp_f(seeds[s][1], f_bmin_y, f_bmax_y);
-        float lambda = 1e-2f;
+        uint8_t seed_count = n_seeds;
+        uint8_t max_iters  = 18U;
+        uint8_t cauchy_at  = 5U;
 
-        for (uint8_t iter = 0U; iter < 18U; iter++)
+        if (stage == 1U)
         {
-            bool use_cauchy = (iter >= 5U);
-            float cur_obj = f_w2 * ((x - f_px) * (x - f_px) + (y - f_py) * (y - f_py));
-            float h00 = f_w2, h01 = 0.0f, h11 = f_w2;
-            float g0  = -f_w2 * (x - f_px);
-            float g1  = -f_w2 * (y - f_py);
+            if (!have_best || n_sel < 4U || !office_wall_map_applicable(amin_x, amax_x, amin_y, amax_y))
+            {
+                break;
+            }
+            uint8_t crossings[DLTDOA_TOP_LOCAL_PAIRS];
+            uint8_t los_cnt = 0U;
+            bool    has_wc  = false;
+            for (uint8_t k = 0U; k < n_sel; k++)
+            {
+                uint8_t cr = office_wall_count_crossings(best_x, best_y, p_rx0[k], p_ry0[k]) +
+                             office_wall_count_crossings(best_x, best_y, p_rxi[k], p_ryi[k]);
+                if (cr > 3U) cr = 3U;
+                crossings[k] = cr;
+                if (cr == 0U) los_cnt++;
+                else          has_wc = true;
+            }
+            if (los_cnt < 3U || !has_wc)
+            {
+                break;
+            }
+            double adj_sum = 0.0;
+            double adj_w[DLTDOA_TOP_LOCAL_PAIRS];
+            for (uint8_t k = 0U; k < n_sel; k++)
+            {
+                double w = raw_w[k];
+                for (uint8_t c = 0U; c < crossings[k]; c++) w *= 0.38;
+                adj_w[k] = w;
+                adj_sum += w;
+            }
+            if (adj_sum <= 1e-6) break;
+            double ascale = (double)n_sel / adj_sum;
+            for (uint8_t k = 0U; k < n_sel; k++) p_nw[k] = (float)(adj_w[k] * ascale);
 
+            seeds[0][0] = best_x;
+            seeds[0][1] = best_y;
+            seed_count  = 1U;
+            max_iters   = 14U;
+            cauchy_at   = 0U;
+        }
+
+        for (uint8_t s = 0U; s < seed_count; s++)
+        {
+            float x = clamp_f(seeds[s][0], f_bmin_x, f_bmax_x);
+            float y = clamp_f(seeds[s][1], f_bmin_y, f_bmax_y);
+            float z = (stage == 1U) ? best_z : f_tag_z;
+            float lambda = 1e-2f;
+
+            for (uint8_t iter = 0U; iter < max_iters; iter++)
+            {
+                bool use_cauchy = (iter >= cauchy_at);
+                float cur_obj = f_w2 * ((x - f_px) * (x - f_px) + (y - f_py) * (y - f_py));
+                float h00 = f_w2, h01 = 0.0f, h11 = f_w2;
+                float g0  = -f_w2 * (x - f_px);
+                float g1  = -f_w2 * (y - f_py);
+
+                for (uint8_t k = 0U; k < n_sel; k++)
+                {
+                    float xk  = x + f_dvx * p_dt[k];
+                    float yk  = y + f_dvy * p_dt[k];
+                    float dx0 = xk - p_rx0[k], dy0 = yk - p_ry0[k], dz0 = z - p_rz0[k];
+                    float dxi = xk - p_rxi[k], dyi = yk - p_ryi[k], dzi = z - p_rzi[k];
+                    float r0  = sqrtf(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
+                    float ri  = sqrtf(dxi * dxi + dyi * dyi + dzi * dzi);
+                    if (r0 < 1e-4f) r0 = 1e-4f;
+                    if (ri < 1e-4f) ri = 1e-4f;
+
+                    float res  = p_dd[k] - (ri - r0);
+                    float ares = fabsf(res);
+                    float w    = p_nw[k];
+                    if (use_cauchy)
+                    {
+                        float c2     = (res > 0.0f) ? p_cneg2[k] : p_cpos2[k];
+                        float ratio2 = (res * res) / c2;
+                        cur_obj += w * c2 * logf(1.0f + ratio2);
+                        w /= (1.0f + ratio2);
+                    }
+                    else if (ares > f_huber_d)
+                    {
+                        cur_obj += w * (2.0f * f_huber_d * ares - f_huber_d * f_huber_d);
+                        w *= (f_huber_d / ares);
+                    }
+                    else
+                    {
+                        cur_obj += w * res * res;
+                    }
+
+                    float jx = (dxi / ri) - (dx0 / r0);
+                    float jy = (dyi / ri) - (dy0 / r0);
+                    h00 += w * jx * jx;
+                    h01 += w * jx * jy;
+                    h11 += w * jy * jy;
+                    g0  += w * jx * res;
+                    g1  += w * jy * res;
+                }
+
+                float a00 = h00 + lambda, a11 = h11 + lambda;
+                float det = a00 * a11 - h01 * h01;
+                if (fabsf(det) < 1e-10f)
+                {
+                    lambda *= 5.0f;
+                    continue;
+                }
+
+                float inv_det = 1.0f / det;
+                float step_x  = ( a11 * g0 - h01 * g1) * inv_det;
+                float step_y  = (-h01 * g0 + a00 * g1) * inv_det;
+                float snorm_sq = step_x * step_x + step_y * step_y;
+                if (snorm_sq > 1.44f)
+                {
+                    float sc = 1.2f / sqrtf(snorm_sq);
+                    step_x *= sc;
+                    step_y *= sc;
+                }
+
+                float nx = clamp_f(x + step_x, f_bmin_x, f_bmax_x);
+                float ny = clamp_f(y + step_y, f_bmin_y, f_bmax_y);
+                float new_obj = f_w2 * ((nx - f_px) * (nx - f_px) + (ny - f_py) * (ny - f_py));
+                for (uint8_t k = 0U; k < n_sel; k++)
+                {
+                    float xk  = nx + f_dvx * p_dt[k];
+                    float yk  = ny + f_dvy * p_dt[k];
+                    float dx0 = xk - p_rx0[k], dy0 = yk - p_ry0[k], dz0 = z - p_rz0[k];
+                    float dxi = xk - p_rxi[k], dyi = yk - p_ryi[k], dzi = z - p_rzi[k];
+                    float r0  = sqrtf(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
+                    float ri  = sqrtf(dxi * dxi + dyi * dyi + dzi * dzi);
+                    if (r0 < 1e-4f) r0 = 1e-4f;
+                    if (ri < 1e-4f) ri = 1e-4f;
+                    float res  = p_dd[k] - (ri - r0);
+                    float ares = fabsf(res);
+                    if (use_cauchy)
+                    {
+                        float c2 = (res > 0.0f) ? p_cneg2[k] : p_cpos2[k];
+                        new_obj += p_nw[k] * c2 * logf(1.0f + (res * res) / c2);
+                    }
+                    else if (ares > f_huber_d)
+                    {
+                        new_obj += p_nw[k] * (2.0f * f_huber_d * ares - f_huber_d * f_huber_d);
+                    }
+                    else
+                    {
+                        new_obj += p_nw[k] * res * res;
+                    }
+                }
+
+                if (new_obj <= cur_obj)
+                {
+                    x = nx;
+                    y = ny;
+                    lambda *= 0.5f;
+                    if (lambda < 1e-4f) lambda = 1e-4f;
+                    if (use_cauchy && snorm_sq < 2.5e-5f) break; /* < 5 mm convergence */
+                }
+                else
+                {
+                    lambda *= 3.0f;
+                    if (lambda > 1e3f) break;
+                }
+            }
+
+            /* Soft-Prior 2.5D Adaptive Z-Height MAP polish (1:1 Android/iOS):
+             * absorbs near-overhead slant-range error without 3D Z-flip */
+            if (n_anchors >= 5U && n_sel >= 4U && isfinite(f_amin_z))
+            {
+                float z_lo = f_tag_z - 0.35f;
+                if (z_lo < 0.45f) z_lo = 0.45f;
+                float z_cap = f_amin_z - 0.35f;
+                if (z_cap < z_lo) z_cap = z_lo;
+                float z_hi = f_tag_z + 0.35f;
+                if (z_hi > z_cap) z_hi = z_cap;
+                if (z_hi > z_lo + 0.05f)
+                {
+                    const float w_zprior2 = 1.0f / (0.26f * 0.26f); /* sigma_Z = 0.26 m */
+                    for (uint8_t zi = 0U; zi < 3U; zi++)
+                    {
+                        float hz = w_zprior2;
+                        float gz = -w_zprior2 * (z - f_tag_z);
+                        for (uint8_t k = 0U; k < n_sel; k++)
+                        {
+                            float xk  = x + f_dvx * p_dt[k];
+                            float yk  = y + f_dvy * p_dt[k];
+                            float dx0 = xk - p_rx0[k], dy0 = yk - p_ry0[k], dz0 = z - p_rz0[k];
+                            float dxi = xk - p_rxi[k], dyi = yk - p_ryi[k], dzi = z - p_rzi[k];
+                            float r0  = sqrtf(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
+                            float ri  = sqrtf(dxi * dxi + dyi * dyi + dzi * dzi);
+                            if (r0 < 1e-4f) r0 = 1e-4f;
+                            if (ri < 1e-4f) ri = 1e-4f;
+                            float res = p_dd[k] - (ri - r0);
+                            float c2  = (res > 0.0f) ? p_cneg2[k] : p_cpos2[k];
+                            float w   = p_nw[k] / (1.0f + (res * res) / c2);
+                            float jz  = (dzi / ri) - (dz0 / r0);
+                            hz += w * jz * jz;
+                            gz += w * jz * res;
+                        }
+                        if (hz > 1e-6f)
+                        {
+                            z = clamp_f(z + clamp_f(gz / hz, -0.18f, 0.18f), z_lo, z_hi);
+                        }
+                        /* Coupled 2D (x, y) Newton polish at updated z */
+                        float h00 = f_w2, h01 = 0.0f, h11 = f_w2;
+                        float g0  = -f_w2 * (x - f_px);
+                        float g1  = -f_w2 * (y - f_py);
+                        for (uint8_t k = 0U; k < n_sel; k++)
+                        {
+                            float xk  = x + f_dvx * p_dt[k];
+                            float yk  = y + f_dvy * p_dt[k];
+                            float dx0 = xk - p_rx0[k], dy0 = yk - p_ry0[k], dz0 = z - p_rz0[k];
+                            float dxi = xk - p_rxi[k], dyi = yk - p_ryi[k], dzi = z - p_rzi[k];
+                            float r0  = sqrtf(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
+                            float ri  = sqrtf(dxi * dxi + dyi * dyi + dzi * dzi);
+                            if (r0 < 1e-4f) r0 = 1e-4f;
+                            if (ri < 1e-4f) ri = 1e-4f;
+                            float res = p_dd[k] - (ri - r0);
+                            float c2  = (res > 0.0f) ? p_cneg2[k] : p_cpos2[k];
+                            float w   = p_nw[k] / (1.0f + (res * res) / c2);
+                            float jx  = (dxi / ri) - (dx0 / r0);
+                            float jy  = (dyi / ri) - (dy0 / r0);
+                            h00 += w * jx * jx;
+                            h01 += w * jx * jy;
+                            h11 += w * jy * jy;
+                            g0  += w * jx * res;
+                            g1  += w * jy * res;
+                        }
+                        float det = (h00 + 1e-3f) * (h11 + 1e-3f) - h01 * h01;
+                        if (fabsf(det) > 1e-9f)
+                        {
+                            float dx = ((h11 + 1e-3f) * g0 - h01 * g1) / det;
+                            float dy = (-h01 * g0 + (h00 + 1e-3f) * g1) / det;
+                            x = clamp_f(x + clamp_f(dx, -0.35f, 0.35f), f_bmin_x, f_bmax_x);
+                            y = clamp_f(y + clamp_f(dy, -0.35f, 0.35f), f_bmin_y, f_bmax_y);
+                        }
+                    }
+                }
+            }
+
+            float wsq = 0.0f, wsum = 0.0f;
+            float obj = f_w2 * ((x - f_px) * (x - f_px) + (y - f_py) * (y - f_py));
+            float fh00 = 0.0f, fh01 = 0.0f, fh11 = 0.0f;
+            uint8_t inliers = 0U;
             for (uint8_t k = 0U; k < n_sel; k++)
             {
                 float xk  = x + f_dvx * p_dt[k];
                 float yk  = y + f_dvy * p_dt[k];
-                float dx0 = xk - p_rx0[k], dy0 = yk - p_ry0[k], dz0 = p_dz0[k];
-                float dxi = xk - p_rxi[k], dyi = yk - p_ryi[k], dzi = p_dzi[k];
+                float dx0 = xk - p_rx0[k], dy0 = yk - p_ry0[k], dz0 = z - p_rz0[k];
+                float dxi = xk - p_rxi[k], dyi = yk - p_ryi[k], dzi = z - p_rzi[k];
                 float r0  = sqrtf(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
                 float ri  = sqrtf(dxi * dxi + dyi * dyi + dzi * dzi);
                 if (r0 < 1e-4f) r0 = 1e-4f;
                 if (ri < 1e-4f) ri = 1e-4f;
-
-                float res  = p_dd[k] - (ri - r0);
-                float ares = fabsf(res);
-                float w    = p_nw[k];
-                if (use_cauchy)
-                {
-                    float c2     = (res >= 0.0f) ? p_cpos2[k] : p_cneg2[k];
-                    float ratio2 = (res * res) / c2;
-                    cur_obj += w * c2 * logf(1.0f + ratio2);
-                    w /= (1.0f + ratio2);
-                }
-                else if (ares > f_huber_d)
-                {
-                    cur_obj += w * (2.0f * f_huber_d * ares - f_huber_d * f_huber_d);
-                    w *= (f_huber_d / ares);
-                }
-                else
-                {
-                    cur_obj += w * res * res;
-                }
-
+                float res = p_dd[k] - (ri - r0);
+                if (fabsf(res) <= 0.75f) inliers++;
+                float c2     = (res > 0.0f) ? p_cneg2[k] : p_cpos2[k];
+                float ratio2 = (res * res) / c2;
+                obj += p_nw[k] * c2 * logf(1.0f + ratio2);
+                float cw = p_nw[k] / (1.0f + ratio2);
+                wsq  += cw * res * res;
+                wsum += cw;
                 float jx = (dxi / ri) - (dx0 / r0);
                 float jy = (dyi / ri) - (dy0 / r0);
-                h00 += w * jx * jx;
-                h01 += w * jx * jy;
-                h11 += w * jy * jy;
-                g0  += w * jx * res;
-                g1  += w * jy * res;
+                fh00 += cw * jx * jx;
+                fh01 += cw * jx * jy;
+                fh11 += cw * jy * jy;
             }
-
-            float a00 = h00 + lambda, a11 = h11 + lambda;
-            float det = a00 * a11 - h01 * h01;
-            if (fabsf(det) < 1e-10f)
+            float crms = (wsum > 1e-6f) ? sqrtf(wsq / wsum) : 99.0f;
+            if (stage == 0U)
             {
-                lambda *= 5.0f;
-                continue;
-            }
-
-            float inv_det = 1.0f / det;
-            float step_x  = ( a11 * g0 - h01 * g1) * inv_det;
-            float step_y  = (-h01 * g0 + a00 * g1) * inv_det;
-            float snorm_sq = step_x * step_x + step_y * step_y;
-            if (snorm_sq > 1.44f)
-            {
-                float sc = 1.2f / sqrtf(snorm_sq);
-                step_x *= sc;
-                step_y *= sc;
-            }
-
-            float nx = clamp_f(x + step_x, f_bmin_x, f_bmax_x);
-            float ny = clamp_f(y + step_y, f_bmin_y, f_bmax_y);
-            float new_obj = f_w2 * ((nx - f_px) * (nx - f_px) + (ny - f_py) * (ny - f_py));
-            for (uint8_t k = 0U; k < n_sel; k++)
-            {
-                float xk  = nx + f_dvx * p_dt[k];
-                float yk  = ny + f_dvy * p_dt[k];
-                float dx0 = xk - p_rx0[k], dy0 = yk - p_ry0[k], dz0 = p_dz0[k];
-                float dxi = xk - p_rxi[k], dyi = yk - p_ryi[k], dzi = p_dzi[k];
-                float r0  = sqrtf(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
-                float ri  = sqrtf(dxi * dxi + dyi * dyi + dzi * dzi);
-                if (r0 < 1e-4f) r0 = 1e-4f;
-                if (ri < 1e-4f) ri = 1e-4f;
-                float res  = p_dd[k] - (ri - r0);
-                float ares = fabsf(res);
-                if (use_cauchy)
+                if (isfinite(x) && isfinite(y) && isfinite(crms) && (!have_best || obj < best_obj))
                 {
-                    float c2 = (res >= 0.0f) ? p_cpos2[k] : p_cneg2[k];
-                    new_obj += p_nw[k] * c2 * logf(1.0f + (res * res) / c2);
-                }
-                else if (ares > f_huber_d)
-                {
-                    new_obj += p_nw[k] * (2.0f * f_huber_d * ares - f_huber_d * f_huber_d);
-                }
-                else
-                {
-                    new_obj += p_nw[k] * res * res;
+                    have_best    = true;
+                    best_x       = x;
+                    best_y       = y;
+                    best_z       = z;
+                    best_rms     = crms;
+                    best_obj     = obj;
+                    best_h00     = fh00;
+                    best_h01     = fh01;
+                    best_h11     = fh11;
+                    best_inliers = inliers;
                 }
             }
-
-            if (new_obj <= cur_obj)
+            else if (isfinite(x) && isfinite(y) && isfinite(crms) && inliers >= 3U)
             {
-                x = nx;
-                y = ny;
-                lambda *= 0.5f;
-                if (lambda < 1e-4f) lambda = 1e-4f;
-                if (use_cauchy && snorm_sq < 2.5e-5f) break; /* < 5 mm convergence */
+                best_x       = x;
+                best_y       = y;
+                best_z       = z;
+                best_rms     = crms;
+                best_obj     = obj;
+                best_h00     = fh00;
+                best_h01     = fh01;
+                best_h11     = fh11;
+                best_inliers = inliers;
             }
-            else
-            {
-                lambda *= 3.0f;
-                if (lambda > 1e3f) break;
-            }
-        }
-
-        float wsq = 0.0f, wsum = 0.0f;
-        float obj = f_w2 * ((x - f_px) * (x - f_px) + (y - f_py) * (y - f_py));
-        float fh00 = 0.0f, fh01 = 0.0f, fh11 = 0.0f;
-        uint8_t inliers = 0U;
-        for (uint8_t k = 0U; k < n_sel; k++)
-        {
-            float xk  = x + f_dvx * p_dt[k];
-            float yk  = y + f_dvy * p_dt[k];
-            float dx0 = xk - p_rx0[k], dy0 = yk - p_ry0[k], dz0 = p_dz0[k];
-            float dxi = xk - p_rxi[k], dyi = yk - p_ryi[k], dzi = p_dzi[k];
-            float r0  = sqrtf(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
-            float ri  = sqrtf(dxi * dxi + dyi * dyi + dzi * dzi);
-            if (r0 < 1e-4f) r0 = 1e-4f;
-            if (ri < 1e-4f) ri = 1e-4f;
-            float res = p_dd[k] - (ri - r0);
-            if (fabsf(res) <= 0.75f) inliers++;
-            float c2     = (res >= 0.0f) ? p_cpos2[k] : p_cneg2[k];
-            float ratio2 = (res * res) / c2;
-            obj += p_nw[k] * c2 * logf(1.0f + ratio2);
-            float cw = p_nw[k] / (1.0f + ratio2);
-            wsq  += cw * res * res;
-            wsum += cw;
-            float jx = (dxi / ri) - (dx0 / r0);
-            float jy = (dyi / ri) - (dy0 / r0);
-            fh00 += cw * jx * jx;
-            fh01 += cw * jx * jy;
-            fh11 += cw * jy * jy;
-        }
-        float crms = (wsum > 1e-6f) ? sqrtf(wsq / wsum) : 99.0f;
-        if (isfinite(x) && isfinite(y) && isfinite(crms) && (!have_best || obj < best_obj))
-        {
-            have_best    = true;
-            best_x       = x;
-            best_y       = y;
-            best_rms     = crms;
-            best_obj     = obj;
-            best_h00     = fh00;
-            best_h01     = fh01;
-            best_h11     = fh11;
-            best_inliers = inliers;
-        }
-        if (s == 0U && has_guess && have_best && best_inliers >= 4U && best_rms <= 0.25f)
-        {
-            break; /* Warm-start converged cleanly -> skip redundant multi-start seeds! */
         }
     }
 
@@ -2658,7 +2858,7 @@ typedef struct
     dltdoa_meas_t meas[DLTDOA_MAX_ANCHORS];
 } dltdoa_round_buf_t;
 
-#define DLTDOA_MAX_KNOWN_ANCHORS  24U
+#define DLTDOA_MAX_KNOWN_ANCHORS  64U
 
 static dltdoa_anchor_cache_t s_anchor_cache[DLTDOA_MAX_KNOWN_ANCHORS];
 static dltdoa_round_buf_t    s_round;
@@ -3190,10 +3390,11 @@ static uint8_t                   s_zone_chal_streak = 0U;
 static dltdoa_pair_eq_t          s_blk_pairs[DLTDOA_MAX_BLK_PAIRS];
 static uint8_t                   s_blk_pair_cnt     = 0U;
 static uint16_t                  s_blk_round_mask   = 0U;
-static uint16_t                  s_blk_uniq_macs[12];
-static double                    s_blk_uniq_x[12];
-static double                    s_blk_uniq_y[12];
-static double                    s_blk_uniq_rssi[12];
+#define DLTDOA_BLK_MAX_UNIQ_ANC  32U
+static uint16_t                  s_blk_uniq_macs[DLTDOA_BLK_MAX_UNIQ_ANC];
+static double                    s_blk_uniq_x[DLTDOA_BLK_MAX_UNIQ_ANC];
+static double                    s_blk_uniq_y[DLTDOA_BLK_MAX_UNIQ_ANC];
+static double                    s_blk_uniq_rssi[DLTDOA_BLK_MAX_UNIQ_ANC];
 static uint8_t                   s_blk_uniq_cnt     = 0U;
 static uint16_t                  s_blk_last_idx     = 0U;
 static uint8_t                   s_blk_dom_rr       = 0U;
@@ -3201,6 +3402,9 @@ static bool                      s_blk_any_final    = false;
 static double                    s_blk_rssi_prior_x = 0.0;
 static double                    s_blk_rssi_prior_y = 0.0;
 static bool                      s_blk_has_rssi_pr  = false;
+static uint8_t                   s_max_seen_rr       = 2U; /* Highest round_idx heard recently (min R2 -> 3 rounds) */
+static uint8_t                   s_recent_max_rr     = 0U;
+static uint8_t                   s_max_rr_stale_blks = 0U;
 
 static double rr_cfo_window_median(const dltdoa_rr_cfo_t *rc)
 {
@@ -3236,7 +3440,7 @@ static void blk_add_uniq_anchor(uint16_t mac, double x_m, double y_m, double eff
             return;
         }
     }
-    if (s_blk_uniq_cnt < 12U)
+    if (s_blk_uniq_cnt < DLTDOA_BLK_MAX_UNIQ_ANC)
     {
         s_blk_uniq_macs[s_blk_uniq_cnt] = mac;
         s_blk_uniq_x[s_blk_uniq_cnt]    = x_m;
@@ -3669,7 +3873,14 @@ static void round_finish_and_solve(void)
                 s_zone_chal_streak = 0U;
             }
 
-            s_block_best = *chosen;
+            if (chosen->rms_m <= 0.65)
+            {
+                s_block_best = *chosen;
+            }
+            else
+            {
+                s_block_best.valid = false;
+            }
         }
         else
         {
@@ -3810,9 +4021,9 @@ static inline void dltdoa_feed_all_wdt(void)
 }
 
 /* Capture-then-decrypt raw RX buffer: keeps DW3000 re-arm < 150 us across 2 ms slots
- * so Round 0 (0..10ms), Round 1 (20..30ms), and Round 2 (40..50ms) NEVER drop packets.
+ * across up to 12 Rounds (R0..R11) without dropping packets.
  * Place psdu[144] first so every entry is 8-byte aligned for nRF52833 SPIM3 EasyDMA. */
-#define DLTDOA_CAP_MAX_FRAMES  24U
+#define DLTDOA_CAP_MAX_FRAMES  72U
 
 typedef struct
 {
@@ -3980,12 +4191,15 @@ static bool dltdoa_dw_wakeup(void)
     return true;
 }
 
-static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_round_mode)
+static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_round_mode, uint8_t target_rounds)
 {
     if (!dltdoa_dw_wakeup())
     {
         return false;
     }
+
+    if (target_rounds < 1U) target_rounds = 1U;
+    if (target_rounds > DLTDOA_MAX_ZONE_SLOTS) target_rounds = DLTDOA_MAX_ZONE_SLOTS;
 
     TickType_t deadline         = xTaskGetTickCount() + pdMS_TO_TICKS(window_ms);
     uint8_t    max_frames       = single_round_mode ? 10U : (DLTDOA_CAP_MAX_FRAMES - 1U);
@@ -4005,9 +4219,9 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
     const uint32_t k_slot_ticks  = 499200UL;
     const uint32_t k_round_ticks = 4992000UL;
     const uint32_t k_slot_lead   = 87360UL;
-    const uint32_t k_poll_lead   = 124800UL;
+    const uint32_t k_poll_lead   = 299520UL; /* 1200 us lead before next-Round Bridge Poll */
     const uint32_t k_slot_to_us  = 820U;
-    const uint32_t k_poll_to_us  = 1100U;
+    const uint32_t k_poll_to_us  = 2600U;    /* 2600 us timeout -> never miss multi-hop Bridge Poll */
     bool           slot_active      = false;
     bool           slot_expect_poll = false;
     uint32_t       slot_base_hi     = 0U;
@@ -4101,13 +4315,22 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
                     first_rx_tick = rx_tick;
                     if (is_acquire)
                     {
-                        /* Lock deadline to 60 ms after first frame so even a 265 ms fast-acquire
-                         * window closes immediately after R0..R2 finish! */
-                        deadline = rx_tick + pdMS_TO_TICKS(60U);
+                        /* Lock deadline to cover all target_rounds (up to 236 ms = R0..R11) after first frame! */
+                        uint32_t acq_tail_ms = (uint32_t)target_rounds * 20U;
+                        if (acq_tail_ms > DLTDOA_MAX_ACTIVE_WINDOW_MS)
+                        {
+                            acq_tail_ms = DLTDOA_MAX_ACTIVE_WINDOW_MS;
+                        }
+                        deadline = rx_tick + pdMS_TO_TICKS(acq_tail_ms);
                     }
                     else
                     {
-                        uint32_t tail_ms = single_round_mode ? DLTDOA_SINGLE_ROUND_TAIL_MS : 58U;
+                        uint32_t tail_ms = single_round_mode ? DLTDOA_SINGLE_ROUND_TAIL_MS
+                                                             : ((uint32_t)target_rounds * 20U);
+                        if (!single_round_mode && tail_ms > DLTDOA_MAX_ACTIVE_WINDOW_MS)
+                        {
+                            tail_ms = DLTDOA_MAX_ACTIVE_WINDOW_MS;
+                        }
                         TickType_t fast_end = rx_tick + pdMS_TO_TICKS(tail_ms);
                         if ((int32_t)(deadline - fast_end) > 0)
                         {
@@ -4166,9 +4389,12 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
             if (is_round_final)
             {
                 uint32_t block_elapsed_ms = dltdoa_rtc_ticks_to_ms(rx_tick - first_rx_tick);
-                if (rounds_done >= 3U || block_elapsed_ms >= 44U)
+                uint32_t min_done_ms = (target_rounds > 1U)
+                                           ? ((uint32_t)(target_rounds - 1U) * 20U + 4U)
+                                           : 4U;
+                if (rounds_done >= target_rounds || block_elapsed_ms >= min_done_ms)
                 {
-                    break; /* All 3 Rounds captured -> straight to 0.2 uA DEEPSLEEP! */
+                    break; /* All target Rounds captured -> straight to 0.2 uA DEEPSLEEP! */
                 }
             }
 
@@ -4330,9 +4556,9 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
     static TickType_t   dec_ticks[DLTDOA_CAP_MAX_FRAMES];
 
     /* Pass 1: Decrypt all captured frames and compute block-wide RSSI-weighted anchor centroid
-     * BEFORE solving Round 0/1/2 (exact match with iOS DLTDOAManager.swift rssiPrior2D!) */
-    static uint16_t pr_macs[12];
-    static double   pr_x[12], pr_y[12], pr_rssi[12];
+     * BEFORE solving Rounds (exact match with iOS DLTDOAManager.swift rssiPrior2D!) */
+    static uint16_t pr_macs[DLTDOA_BLK_MAX_UNIQ_ANC];
+    static double   pr_x[DLTDOA_BLK_MAX_UNIQ_ANC], pr_y[DLTDOA_BLK_MAX_UNIQ_ANC], pr_rssi[DLTDOA_BLK_MAX_UNIQ_ANC];
     uint8_t  pr_cnt = 0U;
 
     for (uint8_t i = 0; i < s_cap_count; i++)
@@ -4378,7 +4604,7 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
                         break;
                     }
                 }
-                if (!found && pr_cnt < 12U)
+                if (!found && pr_cnt < DLTDOA_BLK_MAX_UNIQ_ANC)
                 {
                     pr_macs[pr_cnt] = dtm.src_mac;
                     pr_x[pr_cnt]    = ax;
@@ -4415,10 +4641,16 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
     }
 
     /* Pass 2: Feed decrypted DTMs into Round accumulator & evaluate each Zone candidate */
+    uint8_t blk_max_rr = 0U;
     for (uint8_t i = 0; i < dec_cnt; i++)
     {
         const dltdoa_dtm_t *dtm = &dec_dtms[i];
         TickType_t rx_tick      = dec_ticks[i];
+
+        if (dtm->round_idx < DLTDOA_MAX_ZONE_SLOTS && dtm->round_idx > blk_max_rr)
+        {
+            blk_max_rr = dtm->round_idx;
+        }
 
         if (s_round.active && s_round.has_poll &&
             (s_round.block_idx != dtm->block_idx || s_round.round_idx != dtm->round_idx))
@@ -4460,6 +4692,36 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
         {
             round_evaluate_candidate();
             round_reset();
+        }
+    }
+
+    if (got_any_dtm)
+    {
+        if (blk_max_rr > s_max_seen_rr)
+        {
+            s_max_seen_rr       = blk_max_rr;
+            s_recent_max_rr     = blk_max_rr;
+            s_max_rr_stale_blks = 0U;
+            DLTDOA_LOG("[DLTDOA] Active rounds expanded -> R0..R%u (%ums)\r\n",
+                       (unsigned)s_max_seen_rr,
+                       (unsigned)((s_max_seen_rr + 1U) * 20U));
+        }
+        else if (blk_max_rr == s_max_seen_rr)
+        {
+            s_max_rr_stale_blks = 0U;
+            s_recent_max_rr     = blk_max_rr;
+        }
+        else
+        {
+            if (blk_max_rr > s_recent_max_rr) s_recent_max_rr = blk_max_rr;
+            s_max_rr_stale_blks++;
+            if (s_max_rr_stale_blks >= 120U)
+            {
+                uint8_t min_rr = (DLTDOA_MIN_ACTIVE_ROUNDS > 0U) ? (uint8_t)(DLTDOA_MIN_ACTIVE_ROUNDS - 1U) : 0U;
+                s_max_seen_rr       = (s_recent_max_rr > min_rr) ? s_recent_max_rr : min_rr;
+                s_recent_max_rr     = 0U;
+                s_max_rr_stale_blks = 0U;
+            }
         }
     }
 
@@ -4701,9 +4963,12 @@ void dltdoa_rx_init(void)
     s_cfo_scale           = 1.0;
     s_has_cfo             = false;
     memset(s_rr_cfo, 0, sizeof(s_rr_cfo));
-    s_locked_zone_rr   = 0xFFU;
-    s_zone_chal_rr     = 0xFFU;
-    s_zone_chal_streak = 0U;
+    s_locked_zone_rr    = 0xFFU;
+    s_zone_chal_rr      = 0xFFU;
+    s_zone_chal_streak  = 0U;
+    s_max_seen_rr       = 2U;
+    s_recent_max_rr     = 0U;
+    s_max_rr_stale_blks = 0U;
     s_has_dyn_bounds   = false;
     s_dyn_min_x        = DLTDOA_ROOM_MIN_X;
     s_dyn_max_x        = DLTDOA_ROOM_MAX_X;
@@ -4765,7 +5030,7 @@ void dltdoa_rx_step(void)
         static uint8_t s_acq_empty = 0;
         uint32_t acq_win_ms = s_fast_acquire_once ? 265U : DLTDOA_ACQUIRE_SLICE_MS;
         s_fast_acquire_once = false;
-        if (poll_rx_window_ms(acq_win_ms, true, false))
+        if (poll_rx_window_ms(acq_win_ms, true, false, DLTDOA_MAX_ZONE_SLOTS))
         {
             s_acq_empty = 0;
             if (s_block_best.valid || s_round.has_poll || s_got_block_poll)
@@ -4981,7 +5246,12 @@ void dltdoa_rx_step(void)
         round_reset();
         block_best_reset();
         s_force_ble_next_fix = woke_by_motion;
-        bool got_w = poll_rx_window_ms(DLTDOA_PRE_POLL_SHORT_MS + DLTDOA_ACTIVE_WINDOW_MS, false, false);
+        uint8_t wake_rr = (uint8_t)(s_max_seen_rr + 1U);
+        if (wake_rr < DLTDOA_MIN_ACTIVE_ROUNDS) wake_rr = DLTDOA_MIN_ACTIVE_ROUNDS;
+        if (wake_rr > DLTDOA_MAX_ZONE_SLOTS) wake_rr = DLTDOA_MAX_ZONE_SLOTS;
+        uint32_t wake_win_ms = (uint32_t)wake_rr * 20U;
+        if (wake_win_ms > DLTDOA_MAX_ACTIVE_WINDOW_MS) wake_win_ms = DLTDOA_MAX_ACTIVE_WINDOW_MS;
+        bool got_w = poll_rx_window_ms(DLTDOA_PRE_POLL_SHORT_MS + wake_win_ms, false, false, wake_rr);
         if (got_w && (s_block_best.valid || s_round.has_poll || s_got_block_poll))
         {
             s_miss_count = 0;
@@ -4998,27 +5268,42 @@ void dltdoa_rx_step(void)
         return;
     }
 
-    /* MOVING: Full 3-Round Multi-Zone FUSE (0..54 ms) + QM33110 Slot-by-Slot Delayed RX @ 4.0 Hz (250 ms)!
-     * If previous block missed Poll (s_miss_count > 0), widen pre-Poll guard by +8 ms so any late-wake
-     * drift is snapped right back to Round 0 Poll on the very next block! */
+    /* MOVING: Adaptive Multi-Round FUSE (R0..R11, auto-sized to active cluster rounds)
+     * + periodic full 12-Round discovery scan every 8 blocks (2.0 s) to catch new zones immediately! */
     uint32_t period_ms    = (1U + DLTDOA_SKIP_MOVING) * DLTDOA_BLOCK_DURATION_MS;
     uint32_t pre_poll_ms  = (s_miss_count > 0U) ? (DLTDOA_PRE_POLL_SHORT_MS + 8U) : DLTDOA_PRE_POLL_SHORT_MS;
     uint32_t wake_lead_ms = DLTDOA_WAKE_HW_MS + pre_poll_ms;
     s_track_cycle_cnt++;
 
+    bool    is_disc_blk = ((s_track_cycle_cnt % DLTDOA_DISCOVERY_PERIOD_BLKS) == 0U);
+    uint8_t target_rr   = is_disc_blk ? DLTDOA_MAX_ZONE_SLOTS : (uint8_t)(s_max_seen_rr + 1U);
+    if (target_rr < DLTDOA_MIN_ACTIVE_ROUNDS) target_rr = DLTDOA_MIN_ACTIVE_ROUNDS;
+    if (target_rr > DLTDOA_MAX_ZONE_SLOTS) target_rr = DLTDOA_MAX_ZONE_SLOTS;
+    uint32_t active_win_ms = (uint32_t)target_rr * 20U;
+    if (active_win_ms > DLTDOA_MAX_ACTIVE_WINDOW_MS) active_win_ms = DLTDOA_MAX_ACTIVE_WINDOW_MS;
+
     TickType_t target_block0 = s_last_poll_tick + dltdoa_ms_to_rtc_ticks(period_ms);
     TickType_t target_wake   = target_block0 - dltdoa_ms_to_rtc_ticks(wake_lead_ms);
     TickType_t now           = xTaskGetTickCount();
+
+    /* If a full 12-Round discovery scan + offline solve ran past next block's wake time,
+     * cleanly advance to the following block's R0 Poll instead of waking up mid-Round! */
+    int32_t wait_ticks = (int32_t)(target_wake - now);
+    if (wait_ticks <= 2)
+    {
+        target_block0 += dltdoa_ms_to_rtc_ticks(DLTDOA_BLOCK_DURATION_MS);
+        target_wake    = target_block0 - dltdoa_ms_to_rtc_ticks(wake_lead_ms);
+        wait_ticks     = (int32_t)(target_wake - now);
+    }
 
 #if DLTDOA_SLEEP_ENABLE
     dltdoa_dw_enter_deepsleep();
 #endif
 
-    int32_t wait_ticks = (int32_t)(target_wake - now);
     if (wait_ticks > 2)
     {
         TickType_t sleep_ticks = (TickType_t)wait_ticks;
-        TickType_t max_ticks   = dltdoa_ms_to_rtc_ticks(period_ms);
+        TickType_t max_ticks   = dltdoa_ms_to_rtc_ticks(period_ms + DLTDOA_BLOCK_DURATION_MS);
         if (sleep_ticks > max_ticks)
         {
             sleep_ticks = (period_ms > wake_lead_ms) ? dltdoa_ms_to_rtc_ticks(period_ms - wake_lead_ms) : 0U;
@@ -5028,7 +5313,7 @@ void dltdoa_rx_step(void)
 
     round_reset();
     block_best_reset();
-    bool got = poll_rx_window_ms(pre_poll_ms + DLTDOA_ACTIVE_WINDOW_MS, false, false);
+    bool got = poll_rx_window_ms(pre_poll_ms + active_win_ms, false, false, target_rr);
 
     if (got && (s_block_best.valid || s_round.has_poll || s_got_block_poll))
     {
