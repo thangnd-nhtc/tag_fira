@@ -5,7 +5,7 @@
  * Pure FiRa 2.0 DL-TDoA Passive RX Tag (ISP3080 / QM33110 + nRF52833)
  * ========================================================================= */
 
-#define FIRMWARE_VERSION            5U
+#define FIRMWARE_VERSION            8U
 
 /* Ultra-Low-Power 4.0 Hz FiRa 2.0 DL-TDoA Tag Architecture (ISP3080 / QM33110 + LIS2DE12):
  *  - MOVING         : skip = 0 -> 4.00 Hz (250 ms) Full 3-Round FUSE + Slot-by-Slot Delayed RX
@@ -19,14 +19,14 @@
 #define DLTDOA_SKIP_DEEP_IDLE       59U
 #define DLTDOA_IDLE_ENTER_MS        4000U  /* Min stationary duration before UWB OFF */
 #define DLTDOA_IDLE_FORCE_MS        8000U  /* Safety cap: force UWB OFF after 8 s even in noisy corner */
-#define DLTDOA_STAT_SETTLE_MIN      3U     /* Require 3 consecutive clean fixes (<=30cm RMS, >=4 anc) before UWB OFF */
+#define DLTDOA_STAT_SETTLE_MIN      4U     /* Require 4 consecutive converged fixes (<=32cm RMS, raw-filt <=25cm) before UWB OFF */
 #define DLTDOA_DEEP_IDLE_ENTER_MS   15000U
 #define DLTDOA_STAT_BLE_HB_MS       2500U  /* Re-broadcast settled (x,y) over BLE every 2.5 s while still */
-#define DLTDOA_STAT_UWB_CHECK_MS    60000U /* Periodic UWB sanity re-settle every 60 s while still */
+#define DLTDOA_STAT_UWB_CHECK_MS    30000U /* Periodic UWB sanity re-settle every 30 s while still */
 
-/* QM33110 Hardware Slot-by-Slot Delayed RX (dwt_setdelayedtrxtime + dwt_setrxtimeout):
- * Opens RX only ~0.45 ms per 2.000 ms FiRa slot instead of continuous 50 ms (~5x less RX airtime!) */
-#define DLTDOA_SLOT_DELAYED_RX      1
+/* QM33110 Continuous Open RX during active rounds (0 = continuous ~52 ms for 3 rounds, then immediate 0.2 uA DEEPSLEEP):
+ * Guarantees 100% R0+R1+R2 multi-zone capture (anc=6..8 like iPhone) with zero slot-switching Poll drops! */
+#define DLTDOA_SLOT_DELAYED_RX      0
 
 /* QM33110 Hardware SNIFF Mode: disabled (FiRa BPRF PLEN_64 = 65.1 us is too short for SNIFF). */
 #define DLTDOA_SNIFF_ENABLE         0

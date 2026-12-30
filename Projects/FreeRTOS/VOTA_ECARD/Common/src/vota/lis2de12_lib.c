@@ -148,10 +148,11 @@ bool lis2_init_dltdoa(void)
     (void)i2c_write(CTRL_REG3, 0x40U);
     /* Latch INT1_SRC & INT1 pin HIGH until read so motion during multi-second sleep is never missed */
     (void)i2c_write(CTRL_REG5, 0x08U);
-    /* >0x02 * 16 mg (>32 mg => >=3 LSB = 47 mg) + 0x00 duration (1 sample = 20 ms @ 50 Hz):
-     * immune to <=32 mg desk noise, 4x faster (<20 ms) instant wake on gentle walk/pickup! */
-    (void)i2c_write(REG_INT1_THS, 0x02U);
-    (void)i2c_write(REG_INT1_DUR, 0x00U);
+    /* >0x04 * 16 mg (>64 mg => >=5 LSB = 78 mg) + 0x01 duration (2 samples = 40 ms @ 50 Hz):
+     * 100% immune to 8-bit LP +/-2..3 LSB (32..48 mg) stationary thermal noise so ZUPT & UWB sleep lock cleanly,
+     * while waking in 40 ms on gentle pickup or walking step! */
+    (void)i2c_write(REG_INT1_THS, 0x04U);
+    (void)i2c_write(REG_INT1_DUR, 0x01U);
     /* High-event on any axis (XH | YH | ZH) */
     (void)i2c_write(REG_INT1_CFG, 0x2AU);
 

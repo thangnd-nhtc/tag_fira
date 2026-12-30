@@ -67,7 +67,7 @@ extern void vota_main_task_wake(void);
 #endif
 #define DLTDOA_MIN_ACTIVE_ROUNDS     3U    /* Minimum 3 Rounds (60 ms) even in small offices */
 #define DLTDOA_MAX_ACTIVE_WINDOW_MS  236U  /* Covers up to 12 Rounds x 20 ms (R0..R11 within 250 ms block) */
-#define DLTDOA_DISCOVERY_PERIOD_BLKS 8U    /* Full 12-Round discovery scan every 8 blocks (2.0 s @ 4 Hz) */
+#define DLTDOA_DISCOVERY_PERIOD_BLKS 40U   /* Full discovery scan every 40 blocks (10.0 s @ 4 Hz) without block overrun */
 #define DLTDOA_SINGLE_ROUND_RX_MS    19U   /* Covers 1 Round: Poll(0) + Resp(2..16) + Final(<=18ms) + margin */
 #define DLTDOA_SINGLE_ROUND_TAIL_MS  18U   /* Early-close RX 18 ms after Poll in single-round mode */
 #define DLTDOA_WAKE_HW_MS            8U    /* QM33110 wake (~3.6ms XTAL + slow-SPI restore + PLL lock + margin) */
@@ -1305,7 +1305,7 @@ static void compute_wls_weights(const dltdoa_meas_t *ref,
     {
         double obs_rssi = meas_eff_rssi(&meas[idx_map[e]], -85.0);
         double eff = (obs_rssi < ref_rssi) ? obs_rssi : ref_rssi;
-        double t = clamp_d((eff + 95.0) / 14.0, 0.0, 1.0);
+        double t = clamp_d((eff + 103.0) / 16.0, 0.0, 1.0);
         double rw = 0.22 + 0.78 * t * t;
         out_w[e] = rw;
         sum_w += rw;
@@ -1336,6 +1336,9 @@ static void compute_geom_cov_2d(double h00, double h01, double h11, double sigma
     if (out_yy != NULL) *out_yy = cyy;
 }
 
+static bool office_wall_map_applicable(double min_x, double max_x, double min_y, double max_y);
+static uint8_t office_wall_count_crossings(float px, float py, float ax, float ay);
+
 static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
                                  const dltdoa_meas_t *meas,
                                  const uint8_t *idx_map,
@@ -1353,10 +1356,17 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
                                  double *out_h00, double *out_h01, double *out_h11)
 {
     double cx = ref->x_m, cy = ref->y_m;
+    double amin_x = ref->x_m, amax_x = ref->x_m, amin_y = ref->y_m, amax_y = ref->y_m;
     for (uint8_t e = 0; e < n_eq; e++)
     {
-        cx += meas[idx_map[e]].x_m;
-        cy += meas[idx_map[e]].y_m;
+        double ax = meas[idx_map[e]].x_m;
+        double ay = meas[idx_map[e]].y_m;
+        cx += ax;
+        cy += ay;
+        if (ax < amin_x) amin_x = ax;
+        if (ax > amax_x) amax_x = ax;
+        if (ay < amin_y) amin_y = ay;
+        if (ay > amax_y) amax_y = ay;
     }
     cx /= (double)(n_eq + 1U);
     cy /= (double)(n_eq + 1U);
@@ -1364,7 +1374,7 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
     double weights[DLTDOA_MAX_ANCHORS];
     compute_wls_weights(ref, meas, idx_map, n_eq, weights);
 
-    /* 4 distinct seeds matching iOS & Android: centroid, RSSI prior, Kalman guess, and Initiator pos */
+    /* 4 distinct seeds matching iOS & Android: Kalman guess, RSSI prior, centroid, and Initiator pos */
     double starts[4][2] = {
         { guess_seed_x, guess_seed_y },
         { rssi_seed_x, rssi_seed_y },
@@ -1378,18 +1388,33 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
     float f_px = (float)prior_x, f_py = (float)prior_y, f_w2 = (float)(prior_w * prior_w);
     float f_ax[DLTDOA_MAX_ANCHORS], f_ay[DLTDOA_MAX_ANCHORS], f_adz[DLTDOA_MAX_ANCHORS];
     float f_dd[DLTDOA_MAX_ANCHORS], f_wt[DLTDOA_MAX_ANCHORS];
+    float f_cneg2[DLTDOA_MAX_ANCHORS], f_cpos2[DLTDOA_MAX_ANCHORS];
+    double ref_r = meas_eff_rssi(ref, -82.0);
     for (uint8_t e = 0; e < n_eq; e++)
     {
         const dltdoa_meas_t *a = &meas[idx_map[e]];
-        f_ax[e]  = (float)a->x_m;
-        f_ay[e]  = (float)a->y_m;
-        f_adz[e] = (float)(tag_z_m - a->z_m);
-        f_dd[e]  = (float)dd[e];
-        f_wt[e]  = (float)weights[e];
+        double obs_r = meas_eff_rssi(a, -85.0);
+        float c_neg  = (obs_r <= ref_r - 5.0) ? 0.22f : 0.32f;
+        float c_pos  = (ref_r <= obs_r - 5.0) ? 0.22f : 0.32f;
+        f_ax[e]    = (float)a->x_m;
+        f_ay[e]    = (float)a->y_m;
+        f_adz[e]   = (float)(tag_z_m - a->z_m);
+        f_dd[e]    = (float)dd[e];
+        f_wt[e]    = (float)weights[e];
+        f_cneg2[e] = c_neg * c_neg;
+        f_cpos2[e] = c_pos * c_pos;
     }
 
+    const bool  allow_cauchy = (n_eq >= 3U); /* >=4 anchors -> redundant equations allow Cauchy NLOS rejection */
+    const float f_huber_d    = 0.45f;
+    const bool  use_wall_map = office_wall_map_applicable(
+        s_has_dyn_bounds ? (s_dyn_min_x + 2.0) : amin_x,
+        s_has_dyn_bounds ? (s_dyn_max_x - 2.0) : amax_x,
+        s_has_dyn_bounds ? (s_dyn_min_y + 2.0) : amin_y,
+        s_has_dyn_bounds ? (s_dyn_max_y - 2.0) : amax_y);
+
     bool  have_best = false;
-    float best_x = (float)cx, best_y = (float)cy, best_tdoa_rms = 1e30f, best_obj_rms = 1e30f;
+    float best_x = (float)cx, best_y = (float)cy, best_tdoa_rms = 1e30f, best_obj_rms = 1e30f, best_rank = 1e30f;
     float best_h00 = 0.0f, best_h01 = 0.0f, best_h11 = 0.0f;
 
     for (int s = 0; s < 4; s++)
@@ -1400,6 +1425,7 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
 
         for (int iter = 0; iter < 18; iter++)
         {
+            bool use_cauchy = allow_cauchy && (iter >= 5);
             float dx0 = x - f_ref_x;
             float dy0 = y - f_ref_y;
             float r0  = sqrtf(dx0 * dx0 + dy0 * dy0 + f_dz0 * f_dz0);
@@ -1422,7 +1448,23 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
 
                 float we   = f_wt[e];
                 float res  = f_dd[e] - (ri - r0);
-                sum_sq += we * res * res;
+                float ares = fabsf(res);
+                if (use_cauchy)
+                {
+                    float c2 = (res > 0.0f) ? f_cneg2[e] : f_cpos2[e];
+                    float ratio2 = (res * res) / c2;
+                    sum_sq += we * c2 * logf(1.0f + ratio2);
+                    we /= (1.0f + ratio2);
+                }
+                else if (allow_cauchy && ares > f_huber_d)
+                {
+                    sum_sq += we * (2.0f * f_huber_d * ares - f_huber_d * f_huber_d);
+                    we *= (f_huber_d / ares);
+                }
+                else
+                {
+                    sum_sq += we * res * res;
+                }
 
                 float jx = (dxi * inv_ri) - (dx0 * inv_r0);
                 float jy = (dyi * inv_ri) - (dy0 * inv_r0);
@@ -1467,8 +1509,21 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
                 float ndxi = nx - f_ax[e], ndyi = ny - f_ay[e], ndzi = f_adz[e];
                 float nri  = sqrtf(ndxi * ndxi + ndyi * ndyi + ndzi * ndzi);
                 if (nri < 1e-4f) nri = 1e-4f;
-                float r = f_dd[e] - (nri - nr0);
-                new_sq += f_wt[e] * r * r;
+                float r  = f_dd[e] - (nri - nr0);
+                float ar = fabsf(r);
+                if (use_cauchy)
+                {
+                    float c2 = (r > 0.0f) ? f_cneg2[e] : f_cpos2[e];
+                    new_sq += f_wt[e] * c2 * logf(1.0f + (r * r) / c2);
+                }
+                else if (allow_cauchy && ar > f_huber_d)
+                {
+                    new_sq += f_wt[e] * (2.0f * f_huber_d * ar - f_huber_d * f_huber_d);
+                }
+                else
+                {
+                    new_sq += f_wt[e] * r * r;
+                }
             }
 
             if (new_sq <= sum_sq)
@@ -1477,7 +1532,7 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
                 y = ny;
                 lambda *= 0.5f;
                 if (lambda < 1e-4f) lambda = 1e-4f;
-                if (step_sq < 2.5e-5f) break; /* < 5 mm convergence */
+                if ((!allow_cauchy || use_cauchy) && step_sq < 2.5e-5f) break; /* < 5 mm convergence */
             }
             else
             {
@@ -1486,12 +1541,12 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
             }
         }
 
-        /* Evaluate RSSI-weighted TDoA RMS, objective RMS, and 2x2 Fisher matrix at converged point */
+        /* Evaluate Cauchy/RSSI-weighted TDoA RMS, objective cost, wall-crossing disambiguation, and Fisher matrix */
         float fdx0 = x - f_ref_x, fdy0 = y - f_ref_y;
         float fr0  = sqrtf(fdx0 * fdx0 + fdy0 * fdy0 + f_dz0 * f_dz0);
         if (fr0 < 1e-4f) fr0 = 1e-4f;
         float inv_fr0 = 1.0f / fr0;
-        float tdoa_sq = 0.0f;
+        float tdoa_sq = 0.0f, w_sum_eval = 0.0f, rob_obj = f_w2 * ((x - f_px) * (x - f_px) + (y - f_py) * (y - f_py));
         float fh00 = 0.0f, fh01 = 0.0f, fh11 = 0.0f;
         for (uint8_t e = 0; e < n_eq; e++)
         {
@@ -1501,32 +1556,51 @@ static bool solve_tdoa_2d_subset(const dltdoa_meas_t *ref,
             float inv_fri = 1.0f / fri;
             float r  = f_dd[e] - (fri - fr0);
             float we = f_wt[e];
-            tdoa_sq += we * r * r;
+            if (allow_cauchy)
+            {
+                float c2 = (r > 0.0f) ? f_cneg2[e] : f_cpos2[e];
+                float ratio2 = (r * r) / c2;
+                rob_obj += we * c2 * logf(1.0f + ratio2);
+                we /= (1.0f + ratio2);
+            }
+            else
+            {
+                rob_obj += we * r * r;
+            }
+            tdoa_sq    += we * r * r;
+            w_sum_eval += we;
             float jx = (fdxi * inv_fri) - (fdx0 * inv_fr0);
             float jy = (fdyi * inv_fri) - (fdy0 * inv_fr0);
             fh00 += we * jx * jx;
             fh01 += we * jx * jy;
             fh11 += we * jy * jy;
         }
-        float inv_neq  = 1.0f / (float)n_eq;
-        float tdoa_rms = sqrtf(tdoa_sq * inv_neq);
-        float obj_sq   = tdoa_sq + f_w2 * ((x - f_px) * (x - f_px) + (y - f_py) * (y - f_py));
-        float obj_rms  = sqrtf(obj_sq * inv_neq);
+        float tdoa_rms = (w_sum_eval > 1e-6f) ? sqrtf(tdoa_sq / w_sum_eval) : 99.0f;
+        float obj_rms  = sqrtf(rob_obj / (float)n_eq);
+        float wall_pen = 0.0f;
+        if (use_wall_map)
+        {
+            uint8_t ref_cr = office_wall_count_crossings(x, y, f_ref_x, f_ref_y);
+            uint16_t tot_cr = ref_cr;
+            for (uint8_t e = 0; e < n_eq; e++)
+            {
+                tot_cr += office_wall_count_crossings(x, y, f_ax[e], f_ay[e]);
+            }
+            wall_pen = 0.06f * (float)tot_cr;
+        }
+        float rank_cost = obj_rms + wall_pen;
 
-        if (isfinite(x) && isfinite(y) && isfinite(tdoa_rms) && (!have_best || obj_rms < best_obj_rms))
+        if (isfinite(x) && isfinite(y) && isfinite(tdoa_rms) && (!have_best || rank_cost < best_rank))
         {
             have_best     = true;
             best_x        = x;
             best_y        = y;
             best_tdoa_rms = tdoa_rms;
             best_obj_rms  = obj_rms;
+            best_rank     = rank_cost;
             best_h00      = fh00;
             best_h01      = fh01;
             best_h11      = fh11;
-        }
-        if (s == 0 && have_best && best_tdoa_rms <= 0.18f)
-        {
-            break; /* Warm-start already converged cleanly */
         }
     }
 
@@ -1973,8 +2047,8 @@ static bool solve_tdoa_multi_round_2d(const dltdoa_pair_eq_t *all_pairs, uint8_t
 
     for (uint8_t pass = 0U; pass < 2U; pass++)
     {
-        double win_db    = (pass == 0U) ? 12.0 : 17.0;
-        double flr_dbm   = (pass == 0U) ? -95.0 : -99.0;
+        double win_db    = (pass == 0U) ? 14.0 : 20.0;
+        double flr_dbm   = (pass == 0U) ? -100.0 : -104.0;
         int    max_rdiff = (pass == 0U) ? 5 : 11;
         double cutoff    = ((max_rssi - win_db) > flr_dbm) ? (max_rssi - win_db) : flr_dbm;
 
@@ -2620,7 +2694,9 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
                              double dt_s, bool is_stationary,
                              double *out_x, double *out_y)
 {
-    if (!kf->initialized || (!is_stationary && dt_s > 6.0) || dt_s > 60.0)
+    /* NEVER wipe EKF state when waking from 60 s stationary check (dt_s = 60.2..62.5 s > 60.0)!
+     * Only hard-reinit on cold boot or after >15 s of active moving UWB outage. */
+    if (!kf->initialized || (!is_stationary && dt_s > 15.0))
     {
         kalman_2d_init(kf, meas_x, meas_y);
         *out_x = meas_x;
@@ -2628,7 +2704,17 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
         return;
     }
 
-    double dt = clamp_d(dt_s, 0.05, 1.0);
+    if (dt_s > 1.5)
+    {
+        kf->st_vx = 0.0;
+        kf->st_vy = 0.0;
+        if (!is_stationary)
+        {
+            if (kf->p[0] < 0.12) kf->p[0] = 0.12;
+            if (kf->p[5] < 0.12) kf->p[5] = 0.12;
+        }
+    }
+    double dt = is_stationary ? clamp_d(dt_s, 0.05, 0.25) : clamp_d(dt_s, 0.05, 1.0);
 
     if (kf->raw_hist_cnt < 3U)
     {
@@ -2661,8 +2747,9 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
         double dprev = hypot(px0 - prev_x, py0 - prev_y);
         double dcurr = hypot(px1 - prev_x, py1 - prev_y);
         double dot   = (px0 - prev_x) * (px1 - prev_x) + (py0 - prev_y) * (py1 - prev_y);
-        /* Require progressive forward advance so two static multipath outliers during SOS never break ZUPT */
-        if (step >= 0.12 && step <= 1.55 && dprev >= 0.25 && dprev <= 1.75 && dcurr >= (dprev + 0.06) && dot > 0.0)
+        /* Exact iOS safety release (DLTDOASolver.swift:L519): breaks out immediately even if Tag is sitting still
+         * after a noisy boot fix (step ~0) or moving smoothly below IMU threshold — zero motion deadlock! */
+        if (step <= 1.60 && dprev >= 0.28 && dcurr >= 0.38 && dot > 0.0)
         {
             detected_walk = true;
         }
@@ -2679,8 +2766,8 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
     bool eff_stat          = is_stationary && !is_coherent_walk;
     bool rescued_from_zupt = is_stationary && is_coherent_walk;
 
-    /* Exact 1:1 iPhone/Android FilterStrength.SMOOTH ("Mượt") 2D CV-EKF profile:
-     * Smooth, jitter-free walking trajectory (zero multipath spikes) + rock-solid calm at rest */
+    /* Natural, unlocked FilterStrength.SMOOTH ("Mượt") 2D CV-EKF profile (1:1 iPhone DLTDOASolver.swift):
+     * Zero position deadbands, zero motion locks, smooth walking + calm convergence at rest */
     double sigma_a     = eff_stat ? 0.035 : (is_multi_zone ? 0.72  : 0.55);
     double sigma_pos   = eff_stat ? 0.020 : (is_multi_zone ? 0.13  : 0.10);
     double min_p00     = eff_stat ? 0.016 : (is_multi_zone ? 0.016 : 0.012);
@@ -2704,7 +2791,7 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
                             : ((rms_m > 0.08) ? (rms_m - 0.08) : 0.0);
     double extra_sig  = clamp_d(floor_sig + 0.70 * excess_rms, floor_sig, 1.50);
     double floor_var  = extra_sig * extra_sig;
-    double stat_mult  = eff_stat ? 4.5 : 1.0;
+    double stat_mult  = eff_stat ? 3.8 : 1.0;
 
     double r_xx, r_xy, r_yy;
     if (has_cov && isfinite(cov_xx) && isfinite(cov_xy) && isfinite(cov_yy) && cov_xx > 0.0 && cov_yy > 0.0)
@@ -2721,9 +2808,8 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
         r_yy = floor_var * stat_mult;
     }
 
-    double yx        = meas_x - kf->st_x;
-    double yy        = meas_y - kf->st_y;
-    double jump_dist = hypot(yx, yy);
+    double yx = meas_x - kf->st_x;
+    double yy = meas_y - kf->st_y;
 
     double s00b = kf->p[0] + r_xx;
     double s01b = kf->p[1] + r_xy;
@@ -2732,10 +2818,11 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
     if (detb < 1e-9) detb = 1e-9;
     double nis_2d = (s11b * yx * yx - 2.0 * s01b * yx * yy + s00b * yy * yy) / detb;
 
-    /* Continuous Soft-Huber Mahalanobis gate (SMOOTH = 3.5): suppresses multipath jumps cleanly */
+    /* Continuous Soft-Huber Mahalanobis gate (SMOOTH = 3.5) + iPhone 1-zone stationary spike guard */
+    double jump_d = hypot(yx, yy);
     const double nis_gate = 3.5;
     double r_scale = 1.0;
-    if (eff_stat && !is_multi_zone && jump_dist > 0.85)
+    if (eff_stat && !is_multi_zone && jump_d > 0.85)
     {
         r_scale = 6.0;
     }
@@ -2807,14 +2894,7 @@ static void kalman_2d_update(dltdoa_kalman_2d_t *kf,
     double step_y    = kf->st_y - prev_y;
     double step_dist = hypot(step_x, step_y);
     double max_step  = max_slew * dt;
-    if (eff_stat && step_dist < 0.035)
-    {
-        kf->st_x  = prev_x;
-        kf->st_y  = prev_y;
-        kf->st_vx = 0.0;
-        kf->st_vy = 0.0;
-    }
-    else if (step_dist > max_step && step_dist > 1e-6)
+    if (step_dist > max_step && step_dist > 1e-6)
     {
         double sc = max_step / step_dist;
         kf->st_x  = prev_x + step_x * sc;
@@ -2874,10 +2954,10 @@ static bool                  s_has_cfo = false;
 static dltdoa_kalman_2d_t    s_kalman;
 static TickType_t            s_last_fix_tick = 0;
 
-/* LIS2DE12 50 Hz HPF IMU ZUPT state (>32 mg = >=3 LSB ignores <=2 LSB stationary thermal noise on desk
- * while P0.24 hardware INT1 wakes MCU in <=20 ms on pickup/walk; 650 ms holdoff bridges footsteps) */
-#define DLTDOA_IMU_MOVE_THS_MG   36
-#define DLTDOA_IMU_ZUPT_HOLD_MS  650U
+/* LIS2DE12 50 Hz 8-bit LP HPF IMU ZUPT state (72 mg 3D threshold rejects +/-2..3 LSB stationary quantization noise
+ * while P0.24 hardware INT1 wakes MCU in 40 ms on pickup/walk; 800 ms holdoff bridges footsteps smoothly) */
+#define DLTDOA_IMU_MOVE_THS_MG   72
+#define DLTDOA_IMU_ZUPT_HOLD_MS  800U
 static bool                  s_imu_available = false;
 static TickType_t            s_last_motion_tick = 0;
 static int16_t               s_last_acc_mg = 0;
@@ -2890,6 +2970,7 @@ static bool                  s_force_ble_next_fix = false;
 static double                s_stat_xs[DLTDOA_STAT_SETTLE_MIN];
 static double                s_stat_ys[DLTDOA_STAT_SETTLE_MIN];
 static uint8_t               s_stat_settle_cnt = 0U;
+static uint8_t               s_stat_wake_blks  = 0U;
 static bool                  s_stat_best_valid = false;
 static double                s_stat_best_x = 0.0;
 static double                s_stat_best_y = 0.0;
@@ -2898,6 +2979,7 @@ static double                s_stat_best_rms = 99.0;
 static void dltdoa_stat_settle_reset(void)
 {
     s_stat_settle_cnt = 0U;
+    s_stat_wake_blks  = 0U;
     s_stat_best_valid = false;
     s_stat_best_rms   = 99.0;
 }
@@ -2908,6 +2990,103 @@ static double median3_d(double a, double b, double c)
     if (b > c) { double t = b; b = c; c = t; }
     if (a > b) { double t = a; a = b; b = t; }
     return b;
+}
+
+static double median4_d(double a, double b, double c, double d)
+{
+    if (a > b) { double t = a; a = b; b = t; }
+    if (c > d) { double t = c; c = d; d = t; }
+    if (a > c) { double t = a; a = c; c = t; }
+    if (b > d) { double t = b; b = d; d = t; }
+    return 0.5 * (b + c);
+}
+
+/* Stateful per-(ref,obs) Median-3 + 0.50 EMA TDoA pre-filter strictly for single-round fallback
+ * (1:1 port of iOS TDOARangeDiffFilter in DLTDOAManager.swift:L755 & L1720; multi-round stays raw zero-lag) */
+#define DLTDOA_SR_PAIR_FILTER_SLOTS 32U
+typedef struct
+{
+    bool       used;
+    uint16_t   ref_mac;
+    uint16_t   obs_mac;
+    uint8_t    cnt;
+    double     win[3];
+    bool       has_ema;
+    double     ema;
+    TickType_t last_tick;
+} dltdoa_sr_pair_filt_t;
+
+static dltdoa_sr_pair_filt_t s_sr_pair_filt[DLTDOA_SR_PAIR_FILTER_SLOTS];
+
+static double sr_pair_dd_filter(uint16_t ref_mac, uint16_t obs_mac, double raw_dd_m, double baseline_m)
+{
+    TickType_t now = xTaskGetTickCount();
+    double max_phys = (baseline_m > 0.25) ? baseline_m : 0.25;
+    double limit    = max_phys * 0.98;
+    if (limit < 0.20) limit = 0.20;
+    double clamped  = clamp_d(raw_dd_m, -limit, limit);
+
+    int slot = -1;
+    int oldest = 0;
+    uint32_t oldest_age = 0U;
+    for (uint8_t i = 0U; i < DLTDOA_SR_PAIR_FILTER_SLOTS; i++)
+    {
+        if (s_sr_pair_filt[i].used && s_sr_pair_filt[i].ref_mac == ref_mac && s_sr_pair_filt[i].obs_mac == obs_mac)
+        {
+            slot = (int)i;
+            break;
+        }
+        if (!s_sr_pair_filt[i].used)
+        {
+            if (slot < 0) slot = (int)i;
+        }
+        else
+        {
+            uint32_t age = (uint32_t)(now - s_sr_pair_filt[i].last_tick);
+            if (age >= oldest_age)
+            {
+                oldest_age = age;
+                oldest     = (int)i;
+            }
+        }
+    }
+    if (slot < 0) slot = oldest;
+
+    dltdoa_sr_pair_filt_t *e = &s_sr_pair_filt[slot];
+    if (!e->used || e->ref_mac != ref_mac || e->obs_mac != obs_mac ||
+        (now - e->last_tick) > pdMS_TO_TICKS(2500U))
+    {
+        e->used    = true;
+        e->ref_mac = ref_mac;
+        e->obs_mac = obs_mac;
+        e->cnt     = 0U;
+        e->has_ema = false;
+        e->ema     = 0.0;
+    }
+
+    if (fabs(raw_dd_m) > (max_phys * 1.03 + 0.35))
+    {
+        return e->has_ema ? (0.80 * e->ema + 0.20 * clamped) : clamped;
+    }
+
+    e->last_tick = now;
+    if (e->cnt < 3U)
+    {
+        e->win[e->cnt++] = clamped;
+    }
+    else
+    {
+        e->win[0] = e->win[1];
+        e->win[1] = e->win[2];
+        e->win[2] = clamped;
+    }
+
+    double med = (e->cnt == 1U) ? e->win[0]
+               : ((e->cnt == 2U) ? (0.5 * (e->win[0] + e->win[1]))
+                                 : median3_d(e->win[0], e->win[1], e->win[2]));
+    e->ema     = e->has_ema ? (e->ema + 0.50 * (med - e->ema)) : med;
+    e->has_ema = true;
+    return e->ema;
 }
 
 static TickType_t            s_last_poll_tick = 0;
@@ -3196,8 +3375,8 @@ static void round_add_dtm(const dltdoa_dtm_t *dtm)
                           ? dtm->fp_dbm : rssi_dbm;
     double nlos_gap = (rssi_dbm - fp_dbm) - 6.0;
     if (nlos_gap < 0.0)  nlos_gap = 0.0;
-    if (nlos_gap > 12.0) nlos_gap = 12.0;
-    m->eff_rssi_dbm = rssi_dbm - 0.85 * nlos_gap;
+    if (nlos_gap > 10.0) nlos_gap = 10.0;
+    m->eff_rssi_dbm = rssi_dbm - 0.50 * nlos_gap;
 
     if (dtm->has_location)
     {
@@ -3559,12 +3738,12 @@ static void round_evaluate_candidate(void)
             double ratio = (double)d_tx / (double)d_rx;
             if (fabs(ratio - 1.0) < 150e-6)
             {
-                /* 15 s staleness expiry (crystal thermal drift after long stationary sleep) */
-                if (rc->has_cfo && dltdoa_rtc_ticks_to_ms(now_cfo_tick - rc->last_upd_tick) > 15000U)
+                /* Preserve warm calibrated crystal CFO across stationary sleep (38.4 MHz XTAL drifts <0.1 ppm/min);
+                 * only clear the 5-sample median ring buffer after >30 s while keeping rc->cfo_scale locked! */
+                if (rc->has_cfo && dltdoa_rtc_ticks_to_ms(now_cfo_tick - rc->last_upd_tick) > 30000U)
                 {
                     rc->win_cnt = 0U;
                     rc->win_idx = 0U;
-                    rc->has_cfo = false;
                     rc->rej_cnt = 0U;
                 }
                 rc->last_upd_tick    = now_cfo_tick;
@@ -3600,32 +3779,16 @@ static void round_evaluate_candidate(void)
         }
     }
 
-    /* Resolve CFO for this Initiator: own cached lock first, else mean of active locked Initiators (<=10 s) */
+    /* Strictly use THIS Initiator's own crystal CFO (NEVER borrow another Initiator's crystal under
+     * Local Monotonic CTB, where 0xA003/0xA005/0xA00A differ by +/-3..5 ppm = 1.5..2.4 m fake TDoA error!).
+     * Retain own warm crystal lock across stationary sleep up to 180 s if Final was missed on 1 round. */
     bool   rr_has_cfo   = false;
     double rr_cfo_scale = 1.0;
-    if (rc != NULL && rc->has_cfo)
+    if (rc != NULL && rc->has_cfo &&
+        dltdoa_rtc_ticks_to_ms(now_cfo_tick - rc->last_upd_tick) <= 180000U)
     {
         rr_has_cfo   = true;
         rr_cfo_scale = rc->cfo_scale;
-    }
-    else
-    {
-        double  sum_cfo = 0.0;
-        uint8_t cnt_cfo = 0U;
-        for (uint8_t k = 0U; k < DLTDOA_MAX_ZONE_SLOTS; k++)
-        {
-            if (s_rr_cfo[k].has_cfo &&
-                dltdoa_rtc_ticks_to_ms(now_cfo_tick - s_rr_cfo[k].last_upd_tick) <= 10000U)
-            {
-                sum_cfo += s_rr_cfo[k].cfo_scale;
-                cnt_cfo++;
-            }
-        }
-        if (cnt_cfo > 0U)
-        {
-            rr_has_cfo   = true;
-            rr_cfo_scale = sum_cfo / (double)cnt_cfo;
-        }
     }
 
     /* Collect within-round (poll_r, resp_i) pairs using THIS Initiator's exact cached Active-PLL CFO! */
@@ -3659,8 +3822,8 @@ static void round_evaluate_candidate(void)
             double ref_r = meas_eff_rssi(ref, -85.0);
             double obs_r = meas_eff_rssi(&s_round.meas[i], -86.0);
             double eff_r = (obs_r < ref_r) ? obs_r : ref_r;
-            /* eff_r already includes -0.85 * nlos_gap penalty (up to -10.2 dB); keep body-attenuated valid anchors down to -99 dBm */
-            if (eff_r < -99.0) continue;
+            /* True PRF64 QM33110 dBm floor (-104 dBm) keeps all 6..9 LOS/edge anchors in multi-round FUSE */
+            if (eff_r < -104.0) continue;
 
             dltdoa_pair_eq_t *eq = &s_blk_pairs[s_blk_pair_cnt++];
             eq->ref_x         = ref->x_m;
@@ -3718,12 +3881,12 @@ static void round_evaluate_candidate(void)
         DLTDOA_LOG("\r\n");
     }
 
-    /* Velocity-projected warm start from coupled 2D EKF */
+    /* Velocity-projected warm start from coupled 2D EKF (zero stale velocity projection if dt > 1.5 s) */
     double guess_x = 0.0, guess_y = 0.0;
     if (s_kalman.initialized)
     {
         double dt_pred = (double)(xTaskGetTickCount() - s_last_fix_tick) * (double)portTICK_PERIOD_MS * 0.001;
-        kalman_2d_predict_pos(&s_kalman, dt_pred, &guess_x, &guess_y);
+        kalman_2d_predict_pos(&s_kalman, (dt_pred <= 1.5) ? dt_pred : 0.0, &guess_x, &guess_y);
     }
 
     double x_m = 0.0, y_m = 0.0, rms_m = 0.0;
@@ -3732,7 +3895,7 @@ static void round_evaluate_candidate(void)
     if (solve_tdoa_2d_ex(s_round.meas, s_round.count, rr_cfo_scale, DLTDOA_TAG_Z_M,
                          s_blk_rssi_prior_x, s_blk_rssi_prior_y, s_blk_has_rssi_pr,
                          guess_x, guess_y, s_kalman.initialized,
-                         NULL, /* Zero Median-3/EMA pre-filter lag */
+                         sr_pair_dd_filter, /* Single-round Median-3 + 0.50 EMA matching iOS DLTDOAManager.swift:L1720 */
                          &x_m, &y_m, &rms_m, &used_anc, &cxx, &cxy, &cyy))
     {
         double mean_rssi = round_compute_mean_rssi_dbm();
@@ -3776,7 +3939,7 @@ static void round_finish_and_solve(void)
     double pred_x = 0.0, pred_y = 0.0;
     if (s_kalman.initialized)
     {
-        kalman_2d_predict_pos(&s_kalman, dt_s, &pred_x, &pred_y);
+        kalman_2d_predict_pos(&s_kalman, (dt_s <= 1.5) ? dt_s : 0.0, &pred_x, &pred_y);
     }
 
     /* PRIMARY PATH: Always-On N-Zone Joint Cauchy-IRLS Fusion (zero pre-filter lag, zero zone-lock hysteresis) */
@@ -3791,10 +3954,11 @@ static void round_finish_and_solve(void)
         double jx = 0.0, jy = 0.0, jrms = 0.0;
         double jcxx = 0.0, jcxy = 0.0, jcyy = 0.0, jrssi = -85.0;
         uint8_t jr_cnt = 0U, ja_cnt = 0U, jinl = 0U, jpairs = 0U, jdom_rr = s_blk_dom_rr;
+        bool has_vel_guess = s_kalman.initialized && (dt_s <= 1.2);
         if (solve_tdoa_multi_round_2d(s_blk_pairs, s_blk_pair_cnt, DLTDOA_TAG_Z_M,
                                       s_blk_rssi_prior_x, s_blk_rssi_prior_y, s_blk_has_rssi_pr,
                                       pred_x, pred_y, s_kalman.initialized,
-                                      s_kalman.st_vx, s_kalman.st_vy, s_kalman.initialized,
+                                      s_kalman.st_vx, s_kalman.st_vy, has_vel_guess,
                                       &jx, &jy, &jrms, &jcxx, &jcxy, &jcyy,
                                       &jr_cnt, &ja_cnt, &jinl, &jpairs, &jrssi, &jdom_rr))
         {
@@ -3891,7 +4055,7 @@ static void round_finish_and_solve(void)
                     s_zone_chal_rr     = top->round_idx;
                     s_zone_chal_streak = 1U;
                 }
-                if (top->anchor_count <= 3U && top->mean_rssi_dbm < -89.0 && jump_d > 2.0 && s_zone_chal_streak < 3U)
+                if (top->anchor_count <= 3U && top->mean_rssi_dbm < -97.0 && jump_d > 2.0 && s_zone_chal_streak < 3U)
                 {
                     s_block_best.valid = false;
                     return;
@@ -3950,34 +4114,38 @@ static void round_finish_and_solve(void)
     s_last_fix.round_idx    = s_block_best.round_idx;
     s_fix_total++;
 
+    double raw_filt_err = hypot(s_block_best.x_m - filt_x, s_block_best.y_m - filt_y);
+
     if (!is_stationary)
     {
         dltdoa_stat_settle_reset();
     }
     else
     {
-        if (!s_stat_best_valid || s_block_best.rms_m < s_stat_best_rms)
-        {
-            s_stat_best_valid = true;
-            s_stat_best_x     = s_block_best.x_m;
-            s_stat_best_y     = s_block_best.y_m;
-            s_stat_best_rms   = s_block_best.rms_m;
-        }
-        if (s_block_best.rms_m <= 0.30 && s_block_best.anchor_count >= 4U)
+        if (s_stat_wake_blks < 250U) s_stat_wake_blks++;
+        s_stat_best_valid = true;
+        s_stat_best_x     = filt_x;
+        s_stat_best_y     = filt_y;
+        s_stat_best_rms   = s_block_best.rms_m;
+
+        /* Only count a settled block when raw solver and SMOOTH EKF have truly converged (<=25 cm),
+         * multi-zone is present (unless single-round cluster), and consecutive EKF spread is <=18 cm! */
+        bool zone_clean = s_block_best.is_multi_zone || (s_max_seen_rr == 0U && s_block_best.anchor_count >= 4U);
+        if (s_block_best.rms_m <= 0.32 && zone_clean && raw_filt_err <= 0.25)
         {
             if (s_stat_settle_cnt > 0U)
             {
                 double px = s_stat_xs[s_stat_settle_cnt - 1U];
                 double py = s_stat_ys[s_stat_settle_cnt - 1U];
-                if (hypot(s_block_best.x_m - px, s_block_best.y_m - py) > 0.50)
+                if (hypot(filt_x - px, filt_y - py) > 0.18)
                 {
                     s_stat_settle_cnt = 0U;
                 }
             }
             if (s_stat_settle_cnt < DLTDOA_STAT_SETTLE_MIN)
             {
-                s_stat_xs[s_stat_settle_cnt] = s_block_best.x_m;
-                s_stat_ys[s_stat_settle_cnt] = s_block_best.y_m;
+                s_stat_xs[s_stat_settle_cnt] = filt_x;
+                s_stat_ys[s_stat_settle_cnt] = filt_y;
                 s_stat_settle_cnt++;
             }
             else
@@ -3987,8 +4155,8 @@ static void round_finish_and_solve(void)
                     s_stat_xs[k] = s_stat_xs[k + 1U];
                     s_stat_ys[k] = s_stat_ys[k + 1U];
                 }
-                s_stat_xs[DLTDOA_STAT_SETTLE_MIN - 1U] = s_block_best.x_m;
-                s_stat_ys[DLTDOA_STAT_SETTLE_MIN - 1U] = s_block_best.y_m;
+                s_stat_xs[DLTDOA_STAT_SETTLE_MIN - 1U] = filt_x;
+                s_stat_ys[DLTDOA_STAT_SETTLE_MIN - 1U] = filt_y;
             }
         }
     }
@@ -4043,7 +4211,9 @@ static void round_finish_and_solve(void)
     block_best_reset();
 }
 
-/* Exclude DWT_INT_CPERR_BIT_MASK so unsynced SP1 STS does NOT abort PSDU reception */
+/* Exclude both DWT_INT_CPERR_BIT_MASK and DWT_INT_CIAERR_BIT_MASK on passive STS_MODE_1 Tag:
+ * Without per-slot STS IV loaded, STS leading-edge asserts CPERR + CIAERR even when RXFCG and
+ * Ipatov CIR (IP_TOA) are 100% valid (dw3720_device.c:L5295)! Ipatov CIR is verified via cir_diag below. */
 #define DLTDOA_RX_FATAL_ERR_MASK \
     ((uint32_t)DWT_INT_RXPHE_BIT_MASK | (uint32_t)DWT_INT_RXFCE_BIT_MASK | \
      (uint32_t)DWT_INT_RXFSL_BIT_MASK | (uint32_t)DWT_INT_RXSTO_BIT_MASK | \
@@ -4239,13 +4409,13 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
 
     TickType_t deadline         = xTaskGetTickCount() + pdMS_TO_TICKS(window_ms);
     uint8_t    max_frames       = single_round_mode ? 10U : (DLTDOA_CAP_MAX_FRAMES - 1U);
-    TickType_t first_rx_tick    = 0;
-    TickType_t round_poll_tick  = 0;
-    TickType_t orphan_resp_tick = 0;
-    uint16_t   round_init_mac   = 0U;
-    uint16_t   orphan_init_mac  = 0U;
-    bool       round_has_poll   = false;
-    uint8_t    rounds_done      = 0U;
+    TickType_t first_rx_tick  = 0;
+    uint64_t   round_poll_ts  = 0ULL;
+    uint64_t   orphan_resp_ts = 0ULL;
+    uint16_t   round_init_mac = 0U;
+    uint16_t   orphan_init_mac = 0U;
+    bool       round_has_poll = false;
+    uint8_t    rounds_done    = 0U;
 #if DLTDOA_SLOT_DELAYED_RX
     /* QM33110 upper-32-bit delayed-TRX time units (1 LSB = 256 / 63.8976 GHz = 4.00641 ns):
      *  - 2.000 ms (1 FiRa slot)  = 499,200 ticks
@@ -4254,9 +4424,9 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
      *  - Poll lead (500 us before next-Round RMARKER) = 124,800 ticks, timeout = 1100 us */
     const uint32_t k_slot_ticks  = 499200UL;
     const uint32_t k_round_ticks = 4992000UL;
-    const uint32_t k_slot_lead   = 87360UL;
+    const uint32_t k_slot_lead   = 112320UL; /* 450 us lead before Responder/Final RMARKER */
     const uint32_t k_poll_lead   = 299520UL; /* 1200 us lead before next-Round Bridge Poll */
-    const uint32_t k_slot_to_us  = 820U;
+    const uint32_t k_slot_to_us  = 980U;     /* 980 us frame wait timeout (covers 85B Final + turnaround jitter) */
     const uint32_t k_poll_to_us  = 2600U;    /* 2600 us timeout -> never miss multi-hop Bridge Poll */
     bool           slot_active      = false;
     bool           slot_expect_poll = false;
@@ -4305,15 +4475,53 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
         }
         if (status & DWT_INT_RXFCG_BIT_MASK)
         {
+            /* Wait up to 60 us for QM33110 CIA engine to finish writing IP_TOA_LO/HI (sets CIADONE or CIAERR on STS_MODE_1) */
+            for (uint8_t cia_try = 0U;
+                 cia_try < 12U && (status & (DWT_INT_CIADONE_BIT_MASK | DWT_INT_CIAERR_BIT_MASK)) == 0U;
+                 cia_try++)
+            {
+                nrf_delay_us(5);
+                status = dwt_readsysstatuslo();
+            }
+
+            dwt_cirdiags_t cir_diag;
+            memset(&cir_diag, 0, sizeof(cir_diag));
+            bool has_ip_diag = (dwt_readdiagnostics_acc(&cir_diag, DWT_ACC_IDX_IP_M) == DWT_SUCCESS);
+            if ((status & (DWT_INT_CIADONE_BIT_MASK | DWT_INT_CIAERR_BIT_MASK)) == 0U ||
+                (has_ip_diag && (cir_diag.accumCount == 0U || cir_diag.peakAmp == 0U)))
+            {
+                s_rx_err_total++;
+                dwt_writesysstatuslo(status | SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
+#if DLTDOA_SLOT_DELAYED_RX
+                if (slot_active && !slot_expect_poll && (next_slot_idx + 1U) <= 9U)
+                {
+                    next_slot_idx++;
+                    uint32_t dly = slot_base_hi + (uint32_t)next_slot_idx * k_slot_ticks - k_slot_lead;
+                    dwt_setrxtimeout(k_slot_to_us);
+                    dwt_setdelayedtrxtime(dly);
+                    if (dwt_rxenable(DWT_START_RX_DELAYED) == DWT_SUCCESS)
+                    {
+                        continue;
+                    }
+                }
+                slot_active = false;
+                dwt_setrxtimeout(0U);
+#endif
+                dwt_rxenable(DWT_START_RX_IMMEDIATE);
+                continue;
+            }
+
             TickType_t rx_tick = xTaskGetTickCount();
             uint8_t rng_bit = 0;
             uint16_t flen = dwt_getframelength(&rng_bit);
             uint8_t ts_raw[5] = {0};
             dwt_readrxtimestamp_ipatov(ts_raw);
-            uint64_t rx_ts    = rd_u40_le(ts_raw);
+            uint64_t rx_ts = rd_u40_le(ts_raw);
+#if DLTDOA_SLOT_DELAYED_RX
             uint32_t rx_ts_hi = (uint32_t)(rx_ts >> 8);
-            bool     is_round_poll  = false;
-            bool     is_round_final = false;
+#endif
+            bool is_round_poll  = false;
+            bool is_round_final = false;
 
             uint16_t payload_len = (flen > 2U) ? (uint16_t)(flen - 2U) : 0U;
             if (payload_len > 0U && payload_len <= DLTDOA_RX_BUF_SIZE &&
@@ -4325,8 +4533,7 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
                 f->rx_tick = rx_tick;
                 f->len     = payload_len;
 
-                dwt_cirdiags_t cir_diag;
-                if (dwt_readdiagnostics_acc(&cir_diag, DWT_ACC_IDX_IP_M) == DWT_SUCCESS)
+                if (has_ip_diag)
                 {
                     if (dwt_calculate_rssi(&cir_diag, DWT_ACC_IDX_IP_M, &f->rssi_q8) != DWT_SUCCESS)
                     {
@@ -4351,13 +4558,16 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
                     first_rx_tick = rx_tick;
                     if (is_acquire)
                     {
-                        /* Lock deadline to cover all target_rounds (up to 236 ms = R0..R11) after first frame! */
-                        uint32_t acq_tail_ms = (uint32_t)target_rounds * 20U;
-                        if (acq_tail_ms > DLTDOA_MAX_ACTIVE_WINDOW_MS)
+                        /* Full 254 ms tail on fast ACQUIRE guarantees >=2 complete Rounds (Poll..Final)
+                         * on one side of the 250 ms block boundary without clipping R0 Final! */
+                        uint32_t acq_tail_ms = (window_ms >= DLTDOA_BLOCK_DURATION_MS)
+                                                   ? (DLTDOA_BLOCK_DURATION_MS + 4U)
+                                                   : ((uint32_t)target_rounds * 20U);
+                        if (window_ms < DLTDOA_BLOCK_DURATION_MS && acq_tail_ms > DLTDOA_MAX_ACTIVE_WINDOW_MS)
                         {
                             acq_tail_ms = DLTDOA_MAX_ACTIVE_WINDOW_MS;
                         }
-                        deadline = rx_tick + pdMS_TO_TICKS(acq_tail_ms);
+                        deadline = rx_tick + dltdoa_ms_to_rtc_ticks(acq_tail_ms);
                     }
                     else
                     {
@@ -4367,15 +4577,17 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
                         {
                             tail_ms = DLTDOA_MAX_ACTIVE_WINDOW_MS;
                         }
-                        TickType_t fast_end = rx_tick + pdMS_TO_TICKS(tail_ms);
-                        if ((int32_t)(deadline - fast_end) > 0)
+                        TickType_t fast_end = rx_tick + dltdoa_ms_to_rtc_ticks(tail_ms);
+                        /* Anchor RX deadline to actual first packet arrival (extend up to +15 ms if woke early) */
+                        int32_t d_end = (int32_t)(fast_end - deadline);
+                        if (d_end < 0 || (!single_round_mode && d_end <= (int32_t)dltdoa_ms_to_rtc_ticks(15U)))
                         {
                             deadline = fast_end;
                         }
                     }
                 }
 
-                /* Unencrypted FiRa 2.0 header 0xAD 0x86 with dst=0xFFFF identifies Poll & Final! */
+                /* Unencrypted FiRa 2.0 header 0xAD 0x86 with dst=0xFFFF identifies Poll (even 48..64B) & Final (odd 37..85B)! */
                 if (!single_round_mode && payload_len >= 6U &&
                     f->psdu[0] == 0xADU && f->psdu[1] == 0x86U)
                 {
@@ -4383,14 +4595,17 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
                     uint16_t src_mac = rd_u16_le(&f->psdu[4]);
                     if (dst_mac == 0xFFFFU)
                     {
-                        uint32_t since_poll_ms = round_has_poll
-                                                     ? dltdoa_rtc_ticks_to_ms(rx_tick - round_poll_tick)
-                                                     : 99U;
-                        bool is_orphan_final = (!round_has_poll && orphan_init_mac != 0U &&
-                                                src_mac == orphan_init_mac &&
-                                                dltdoa_rtc_ticks_to_ms(rx_tick - orphan_resp_tick) <= 18U);
-                        if ((round_has_poll && src_mac == round_init_mac &&
-                             since_poll_ms >= 3U && since_poll_ms <= 19U) || is_orphan_final)
+                        /* 1.8 ms = 115,015,680 ticks; 18.0 ms = 1,150,156,800 ticks; 19.5 ms = 1,246,003,200 ticks */
+                        int64_t since_poll_dt = round_has_poll ? diff_ts40(rx_ts, round_poll_ts) : -1LL;
+                        bool is_final_len     = (payload_len >= 37U) && ((payload_len & 1U) == 1U);
+                        bool is_orphan_final  = (!round_has_poll && orphan_init_mac != 0U &&
+                                                 src_mac == orphan_init_mac &&
+                                                 diff_ts40(rx_ts, orphan_resp_ts) > 0LL &&
+                                                 diff_ts40(rx_ts, orphan_resp_ts) <= 1150156800LL);
+                        if (is_final_len ||
+                            (round_has_poll && src_mac == round_init_mac &&
+                             since_poll_dt >= 115015680LL && since_poll_dt <= 1246003200LL) ||
+                            is_orphan_final)
                         {
                             is_round_final  = true;
                             rounds_done++;
@@ -4400,7 +4615,7 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
                         else
                         {
                             is_round_poll   = true;
-                            round_poll_tick = rx_tick;
+                            round_poll_ts   = rx_ts;
                             round_init_mac  = src_mac;
                             round_has_poll  = true;
                             orphan_init_mac = 0U;
@@ -4408,13 +4623,14 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
                     }
                     else if (!round_has_poll)
                     {
-                        /* Heard unicast Response to Initiator dst_mac after missing Poll ->
-                         * prevent upcoming Final from dst_mac being mistaken for a new Poll! */
-                        orphan_init_mac  = dst_mac;
-                        orphan_resp_tick = rx_tick;
+                        orphan_init_mac = dst_mac;
+                        orphan_resp_ts  = rx_ts;
                     }
                 }
             }
+#if !DLTDOA_SLOT_DELAYED_RX
+            (void)is_round_poll;
+#endif
 
             dwt_writesysstatuslo(status | SYS_STATUS_ALL_RX_GOOD | SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
             if (s_cap_count >= max_frames)
@@ -4428,7 +4644,7 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
                 uint32_t min_done_ms = (target_rounds > 1U)
                                            ? ((uint32_t)(target_rounds - 1U) * 20U + 4U)
                                            : 4U;
-                if (rounds_done >= target_rounds || block_elapsed_ms >= min_done_ms)
+                if (!is_acquire && (rounds_done >= target_rounds || block_elapsed_ms >= min_done_ms))
                 {
                     break; /* All target Rounds captured -> straight to 0.2 uA DEEPSLEEP! */
                 }
@@ -4475,10 +4691,11 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
                 else if (slot_active)
                 {
                     /* Responder slot received -> advance to next 2.000 ms slot via HW Delayed RX */
-                    uint32_t cur_slot = ((uint32_t)(rx_ts_hi - slot_base_hi) + (k_slot_ticks / 2UL)) / k_slot_ticks;
+                    int32_t dt_hi = (int32_t)(rx_ts_hi - slot_base_hi);
+                    uint32_t cur_slot = (dt_hi > 0) ? (((uint32_t)dt_hi + (k_slot_ticks / 2UL)) / k_slot_ticks) : 0UL;
                     next_slot_idx     = (uint8_t)(cur_slot + 1U);
                     slot_expect_poll  = false;
-                    if (next_slot_idx <= 9U)
+                    if (dt_hi > 0 && next_slot_idx <= 9U)
                     {
                         uint32_t dly = slot_base_hi + (uint32_t)next_slot_idx * k_slot_ticks - k_slot_lead;
                         dwt_setrxtimeout(k_slot_to_us);
@@ -4591,11 +4808,17 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
     static dltdoa_dtm_t dec_dtms[DLTDOA_CAP_MAX_FRAMES];
     static TickType_t   dec_ticks[DLTDOA_CAP_MAX_FRAMES];
 
-    /* Pass 1: Decrypt all captured frames and compute block-wide RSSI-weighted anchor centroid
-     * BEFORE solving Rounds (exact match with iOS DLTDOAManager.swift rssiPrior2D!) */
+    /* Pass 1: Decrypt all captured frames, refresh anchor coordinate cache & latest R0 schedule phase,
+     * and isolate the best single block_idx so ACQUIRE windows spanning Block K -> Block K+1 NEVER mix! */
     static uint16_t pr_macs[DLTDOA_BLK_MAX_UNIQ_ANC];
     static double   pr_x[DLTDOA_BLK_MAX_UNIQ_ANC], pr_y[DLTDOA_BLK_MAX_UNIQ_ANC], pr_rssi[DLTDOA_BLK_MAX_UNIQ_ANC];
     uint8_t  pr_cnt = 0U;
+    uint8_t  blk_max_rr = 0U;
+
+    uint16_t b_ids[4]     = {0};
+    uint16_t b_pmask[4]   = {0};
+    uint8_t  b_frames[4]  = {0};
+    uint8_t  n_blks_found = 0U;
 
     for (uint8_t i = 0; i < s_cap_count; i++)
     {
@@ -4609,44 +4832,42 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
             {
                 anchor_cache_update(dtm.src_mac, dtm.x_mm, dtm.y_mm, dtm.z_mm);
             }
-
-            double ax = 0.0, ay = 0.0, az = 0.0;
-            bool has_xy = false;
-            if (dtm.has_location)
+            if (dtm.round_idx < DLTDOA_MAX_ZONE_SLOTS && dtm.round_idx > blk_max_rr)
             {
-                ax = (double)dtm.x_mm * 0.001;
-                ay = (double)dtm.y_mm * 0.001;
-                has_xy = true;
+                blk_max_rr = dtm.round_idx;
             }
-            else if (anchor_cache_lookup(dtm.src_mac, &ax, &ay, &az))
+            if (dtm.msg_type == DLTDOA_MSG_POLL)
             {
-                has_xy = true;
+                uint32_t rr_off_ms = (uint32_t)dtm.round_idx * 20U;
+                s_last_poll_tick = f->rx_tick - dltdoa_ms_to_rtc_ticks(rr_off_ms);
+                got_poll_tick    = true;
+                s_got_block_poll = true;
+            }
+            else if (!got_poll_tick && fallback_poll_tick == 0U)
+            {
+                uint32_t slot_in_rr = (dtm.slot_hint != 0xFFU)
+                                          ? (uint32_t)(dtm.slot_hint % 10U)
+                                          : ((dtm.msg_type == DLTDOA_MSG_FINAL) ? 7U : 2U);
+                uint32_t off_ms = (uint32_t)dtm.round_idx * 20U + slot_in_rr * 2U;
+                fallback_poll_tick = f->rx_tick - dltdoa_ms_to_rtc_ticks(off_ms);
             }
 
-            if (has_xy && isfinite(dtm.rssi_dbm) && dtm.rssi_dbm < -10.0 && dtm.rssi_dbm > -125.0)
+            uint8_t b_slot = 0xFFU;
+            for (uint8_t b = 0U; b < n_blks_found; b++)
             {
-                double fp = (isfinite(dtm.fp_dbm) && dtm.fp_dbm < -10.0 && dtm.fp_dbm > -130.0)
-                                ? dtm.fp_dbm : dtm.rssi_dbm;
-                double gap = clamp_d((dtm.rssi_dbm - fp) - 6.0, 0.0, 12.0);
-                double eff_r = dtm.rssi_dbm - 0.85 * gap;
-
-                bool found = false;
-                for (uint8_t k = 0; k < pr_cnt; k++)
+                if (b_ids[b] == dtm.block_idx) { b_slot = b; break; }
+            }
+            if (b_slot == 0xFFU && n_blks_found < 4U)
+            {
+                b_slot = n_blks_found++;
+                b_ids[b_slot] = dtm.block_idx;
+            }
+            if (b_slot < 4U)
+            {
+                b_frames[b_slot]++;
+                if (dtm.msg_type == DLTDOA_MSG_POLL && dtm.round_idx < DLTDOA_MAX_ZONE_SLOTS)
                 {
-                    if (pr_macs[k] == dtm.src_mac)
-                    {
-                        if (eff_r > pr_rssi[k]) { pr_rssi[k] = eff_r; pr_x[k] = ax; pr_y[k] = ay; }
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found && pr_cnt < DLTDOA_BLK_MAX_UNIQ_ANC)
-                {
-                    pr_macs[pr_cnt] = dtm.src_mac;
-                    pr_x[pr_cnt]    = ax;
-                    pr_y[pr_cnt]    = ay;
-                    pr_rssi[pr_cnt] = eff_r;
-                    pr_cnt++;
+                    b_pmask[b_slot] |= (uint16_t)(1U << dtm.round_idx);
                 }
             }
 
@@ -4658,12 +4879,103 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
         dltdoa_feed_all_wdt();
     }
 
+    (void)dec_ticks;
+    uint16_t solve_blk_idx = (dec_cnt > 0U) ? dec_dtms[dec_cnt - 1U].block_idx : 0U;
+    uint16_t best_blk_score = 0U;
+    for (uint8_t b = 0U; b < n_blks_found; b++)
+    {
+        uint8_t p_rounds = 0U;
+        for (uint8_t r = 0U; r < DLTDOA_MAX_ZONE_SLOTS; r++)
+        {
+            if (b_pmask[b] & (uint16_t)(1U << r)) p_rounds++;
+        }
+        uint16_t sc = (uint16_t)p_rounds * 32U + (uint16_t)b_frames[b];
+        if (sc >= best_blk_score)
+        {
+            best_blk_score = sc;
+            solve_blk_idx  = b_ids[b];
+        }
+    }
+
+    /* Pre-pass: harvest intra-round Poll->Final CFO from any secondary block_idx before solving solve_blk_idx */
+    if (n_blks_found > 1U)
+    {
+        round_reset();
+        block_best_reset();
+        for (uint8_t i = 0; i < dec_cnt; i++)
+        {
+            const dltdoa_dtm_t *dtm = &dec_dtms[i];
+            if (dtm->block_idx == solve_blk_idx) continue;
+            if (s_round.active && s_round.has_poll &&
+                (s_round.block_idx != dtm->block_idx || s_round.round_idx != dtm->round_idx))
+            {
+                round_evaluate_candidate();
+            }
+            round_add_dtm(dtm);
+            if (dtm->msg_type == DLTDOA_MSG_FINAL)
+            {
+                round_evaluate_candidate();
+                round_reset();
+            }
+        }
+        round_evaluate_candidate();
+        round_reset();
+        block_best_reset();
+    }
+
+    /* Compute block-wide RSSI-weighted anchor centroid strictly for solve_blk_idx */
+    for (uint8_t i = 0; i < dec_cnt; i++)
+    {
+        const dltdoa_dtm_t *dtm = &dec_dtms[i];
+        if (dtm->block_idx != solve_blk_idx) continue;
+
+        double ax = 0.0, ay = 0.0, az = 0.0;
+        bool has_xy = false;
+        if (dtm->has_location)
+        {
+            ax = (double)dtm->x_mm * 0.001;
+            ay = (double)dtm->y_mm * 0.001;
+            has_xy = true;
+        }
+        else if (anchor_cache_lookup(dtm->src_mac, &ax, &ay, &az))
+        {
+            has_xy = true;
+        }
+
+        if (has_xy && isfinite(dtm->rssi_dbm) && dtm->rssi_dbm < -10.0 && dtm->rssi_dbm > -125.0)
+        {
+            double fp = (isfinite(dtm->fp_dbm) && dtm->fp_dbm < -10.0 && dtm->fp_dbm > -130.0)
+                            ? dtm->fp_dbm : dtm->rssi_dbm;
+            double gap = clamp_d((dtm->rssi_dbm - fp) - 6.0, 0.0, 10.0);
+            double eff_r = dtm->rssi_dbm - 0.50 * gap;
+
+            bool found = false;
+            for (uint8_t k = 0; k < pr_cnt; k++)
+            {
+                if (pr_macs[k] == dtm->src_mac)
+                {
+                    if (eff_r > pr_rssi[k]) { pr_rssi[k] = eff_r; pr_x[k] = ax; pr_y[k] = ay; }
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && pr_cnt < DLTDOA_BLK_MAX_UNIQ_ANC)
+            {
+                pr_macs[pr_cnt] = dtm->src_mac;
+                pr_x[pr_cnt]    = ax;
+                pr_y[pr_cnt]    = ay;
+                pr_rssi[pr_cnt] = eff_r;
+                pr_cnt++;
+            }
+        }
+    }
+
     if (pr_cnt > 0U)
     {
         double w_sum = 0.0, wx = 0.0, wy = 0.0;
         for (uint8_t k = 0; k < pr_cnt; k++)
         {
-            double w = pow(10.0, (pr_rssi[k] + 95.0) * 0.1);
+            double w = pow(10.0, (pr_rssi[k] + 103.0) * 0.1);
             w_sum += w;
             wx    += w * pr_x[k];
             wy    += w * pr_y[k];
@@ -4676,53 +4988,17 @@ static bool poll_rx_window_ms(uint32_t window_ms, bool is_acquire, bool single_r
         }
     }
 
-    /* Pass 2: Feed decrypted DTMs into Round accumulator & evaluate each Zone candidate */
-    uint8_t blk_max_rr = 0U;
+    /* Pass 2: Feed strictly single-block (solve_blk_idx) DTMs into Round accumulator & evaluate candidates */
     for (uint8_t i = 0; i < dec_cnt; i++)
     {
         const dltdoa_dtm_t *dtm = &dec_dtms[i];
-        TickType_t rx_tick      = dec_ticks[i];
-
-        if (dtm->round_idx < DLTDOA_MAX_ZONE_SLOTS && dtm->round_idx > blk_max_rr)
-        {
-            blk_max_rr = dtm->round_idx;
-        }
+        if (dtm->block_idx != solve_blk_idx) continue;
 
         if (s_round.active && s_round.has_poll &&
             (s_round.block_idx != dtm->block_idx || s_round.round_idx != dtm->round_idx))
         {
             round_evaluate_candidate();
         }
-        if (dtm->msg_type == DLTDOA_MSG_POLL)
-        {
-            uint32_t rr_off_ms = (uint32_t)dtm->round_idx * 20U;
-            s_last_poll_tick = rx_tick - dltdoa_ms_to_rtc_ticks(rr_off_ms);
-            got_poll_tick    = true;
-            s_got_block_poll = true;
-        }
-        else if (!got_poll_tick)
-        {
-            /* CRITICAL FIX:
-             *  - For FINAL DTM (dynamic slot n_resp+1, e.g. slot 7 = 14 ms in 13-base preset):
-             *    if matched_slot is 0..9 use exact slot_in_rr * 2 ms; otherwise default to 14 ms (NOT 4 ms!).
-             *  - Only latch the FIRST non-Poll DTM's estimate so a Final with slot_hint=0xFF cannot
-             *    clobber an earlier Responder's exact slot_in_rr estimate! */
-            if (fallback_poll_tick == 0U)
-            {
-                uint32_t slot_in_rr;
-                if (dtm->slot_hint != 0xFFU)
-                {
-                    slot_in_rr = (uint32_t)(dtm->slot_hint % 10U);
-                }
-                else
-                {
-                    slot_in_rr = (dtm->msg_type == DLTDOA_MSG_FINAL) ? 7U : 2U;
-                }
-                uint32_t off_ms = (uint32_t)dtm->round_idx * 20U + slot_in_rr * 2U;
-                fallback_poll_tick = rx_tick - dltdoa_ms_to_rtc_ticks(off_ms);
-            }
-        }
-
         round_add_dtm(dtm);
         if (dtm->msg_type == DLTDOA_MSG_FINAL)
         {
@@ -5064,14 +5340,26 @@ void dltdoa_rx_step(void)
     if (s_sched_state == DLTDOA_STATE_ACQUIRE)
     {
         static uint8_t s_acq_empty = 0;
-        uint32_t acq_win_ms = s_fast_acquire_once ? 265U : DLTDOA_ACQUIRE_SLICE_MS;
+        uint32_t acq_win_ms = s_fast_acquire_once ? 275U : DLTDOA_ACQUIRE_SLICE_MS;
         s_fast_acquire_once = false;
         if (poll_rx_window_ms(acq_win_ms, true, false, DLTDOA_MAX_ZONE_SLOTS))
         {
             s_acq_empty = 0;
             if (s_block_best.valid || s_round.has_poll || s_got_block_poll)
             {
-                round_finish_and_solve();
+                round_evaluate_candidate();
+                round_reset();
+                uint8_t acq_rounds = 0U;
+                for (uint8_t b = 0U; b < DLTDOA_MAX_ZONE_SLOTS; b++)
+                {
+                    if (s_blk_round_mask & (uint16_t)(1U << b)) acq_rounds++;
+                }
+                /* If we already have a valid position in a multi-round cluster, skip solving a clipped
+                 * 1-round ACQUIRE slice and enter aligned TRACK immediately to solve full R0..R2! */
+                if (!s_last_fix.valid || s_max_seen_rr == 0U || acq_rounds >= 2U)
+                {
+                    round_finish_and_solve();
+                }
                 round_reset();
                 block_best_reset();
                 s_miss_count      = 0;
@@ -5153,46 +5441,31 @@ void dltdoa_rx_step(void)
         return;
     }
 
-    /* --- Phase 2: Cách 1 (Settle-Before-Sleep Zero-UWB BLE Keep-Alive + 2.0 Hz Full 3-Round FUSE) --- */
+    /* --- Phase 2: Settle-Before-Sleep Zero-UWB BLE Keep-Alive + 4.0 Hz Full Multi-Round FUSE --- */
     uint32_t active_skip = dltdoa_get_active_block_skip();
     uint32_t still_ms    = s_imu_available ? dltdoa_rtc_ticks_to_ms(xTaskGetTickCount() - s_last_motion_tick) : 0U;
     bool     settle_ok   = (s_stat_settle_cnt >= DLTDOA_STAT_SETTLE_MIN);
-    bool     settle_cap  = (still_ms >= DLTDOA_IDLE_FORCE_MS);
 
-    /* STATIONARY > 4 s AND settled with at least 1 fresh fix in this wake session
-     * (3 consecutive clean fixes <=30cm RMS, >=4 anc, <=50cm spread; or 8 s safety cap with best fix):
-     * lock settled median, shut down QM33110 to 0.2 uA! */
-    if ((active_skip > DLTDOA_SKIP_MOVING) && s_last_fix.valid && s_stat_best_valid && (settle_ok || settle_cap))
+    /* STATIONARY > 4 s AND truly converged (4 consecutive multi-zone fixes <=32cm RMS, raw-filt <=25cm,
+     * spread <=18cm, after >=6 blocks in this wake session — NEVER freeze an unconverged FALLBACK(best)!):
+     * lock 4-sample median, shut down QM33110 to 0.2 uA! */
+    if ((active_skip > DLTDOA_SKIP_MOVING) && s_last_fix.valid && settle_ok && (s_stat_wake_blks >= 6U))
     {
-        if (settle_ok)
-        {
-            double lock_x = median3_d(s_stat_xs[0], s_stat_xs[1], s_stat_xs[2]);
-            double lock_y = median3_d(s_stat_ys[0], s_stat_ys[1], s_stat_ys[2]);
-            s_last_fix.x_m = lock_x;
-            s_last_fix.y_m = lock_y;
-            s_kalman.st_x  = lock_x;
-            s_kalman.st_y  = lock_y;
-            s_kalman.st_vx = 0.0;
-            s_kalman.st_vy = 0.0;
-            ble_broadcast_fix(&s_last_fix);
-        }
-        else if (s_stat_best_valid)
-        {
-            s_last_fix.x_m = s_stat_best_x;
-            s_last_fix.y_m = s_stat_best_y;
-            s_kalman.st_x  = s_stat_best_x;
-            s_kalman.st_y  = s_stat_best_y;
-            s_kalman.st_vx = 0.0;
-            s_kalman.st_vy = 0.0;
-            ble_broadcast_fix(&s_last_fix);
-        }
+        double lock_x = median4_d(s_stat_xs[0], s_stat_xs[1], s_stat_xs[2], s_stat_xs[3]);
+        double lock_y = median4_d(s_stat_ys[0], s_stat_ys[1], s_stat_ys[2], s_stat_ys[3]);
+        s_last_fix.x_m = lock_x;
+        s_last_fix.y_m = lock_y;
+        s_kalman.st_x  = lock_x;
+        s_kalman.st_y  = lock_y;
+        s_kalman.st_vx = 0.0;
+        s_kalman.st_vy = 0.0;
+        ble_broadcast_fix(&s_last_fix);
 
 #if DLTDOA_SLEEP_ENABLE
         dltdoa_dw_enter_deepsleep();
 #endif
         TickType_t stat_start = xTaskGetTickCount();
-        DLTDOA_LOG("[DLTDOA] STATIONARY %s XY=(%ld,%ld)cm -> UWB OFF (0.2uA), BLE every %ums\r\n",
-                   settle_ok ? "SETTLED(3)" : "FALLBACK(best)",
+        DLTDOA_LOG("[DLTDOA] STATIONARY SETTLED(4) XY=(%ld,%ld)cm -> UWB OFF (0.2uA), BLE every %ums\r\n",
                    (long)lround(s_last_fix.x_m * 100.0),
                    (long)lround(s_last_fix.y_m * 100.0),
                    (unsigned)DLTDOA_STAT_BLE_HB_MS);
@@ -5225,7 +5498,7 @@ void dltdoa_rx_step(void)
             tag_hw_poll();
             ble_broadcast_fix(&s_last_fix);
 
-            /* Periodic 60 s UWB sanity re-settle in case Tag was moved ultra-slowly below 32 mg */
+            /* Periodic 30 s UWB sanity re-settle in case Tag was moved ultra-slowly below IMU threshold */
             if (dltdoa_rtc_ticks_to_ms(xTaskGetTickCount() - stat_start) >= DLTDOA_STAT_UWB_CHECK_MS)
             {
                 break;
@@ -5239,6 +5512,9 @@ void dltdoa_rx_step(void)
         }
 
         uint32_t slept_ms = dltdoa_rtc_ticks_to_ms(xTaskGetTickCount() - stat_start);
+        /* Refresh s_last_fix_tick on wake so waking from >15 s stationary sleep NEVER triggers
+         * the >15 s moving-outage EKF hard-reset (which teleported to 1 raw wake fix)! */
+        s_last_fix_tick = xTaskGetTickCount();
         dltdoa_stat_settle_reset();
         if (woke_by_motion)
         {
@@ -5253,7 +5529,7 @@ void dltdoa_rx_step(void)
             }
         }
 
-        /* Open UWB RX IMMEDIATELY (0 ms dead wait!) on motion wake after >=1 s sleep for guaranteed <250 ms first fix */
+        /* Open full-block UWB RX IMMEDIATELY on wake after >=1 s sleep for guaranteed multi-round sync */
         if (slept_ms >= 1000U)
         {
             s_sched_state        = DLTDOA_STATE_ACQUIRE;
@@ -5304,9 +5580,11 @@ void dltdoa_rx_step(void)
         return;
     }
 
-    /* MOVING: Adaptive Multi-Round FUSE (R0..R11, auto-sized to active cluster rounds)
-     * + periodic full 12-Round discovery scan every 8 blocks (2.0 s) to catch new zones immediately! */
-    uint32_t period_ms    = (1U + DLTDOA_SKIP_MOVING) * DLTDOA_BLOCK_DURATION_MS;
+    /* MOVING (4.0 Hz = 250 ms) or UNSETTLED STATIONARY >8 s (1.0 Hz = 1000 ms low-duty tracking until converged):
+     * Adaptive Multi-Round FUSE (R0..R11) + periodic full 12-Round discovery scan every 8 cycles! */
+    uint32_t period_ms = ((active_skip > DLTDOA_SKIP_MOVING) && (still_ms >= DLTDOA_IDLE_FORCE_MS) && !settle_ok)
+                             ? (4U * DLTDOA_BLOCK_DURATION_MS)
+                             : ((1U + DLTDOA_SKIP_MOVING) * DLTDOA_BLOCK_DURATION_MS);
     uint32_t pre_poll_ms  = (s_miss_count > 0U) ? (DLTDOA_PRE_POLL_SHORT_MS + 8U) : DLTDOA_PRE_POLL_SHORT_MS;
     uint32_t wake_lead_ms = DLTDOA_WAKE_HW_MS + pre_poll_ms;
     s_track_cycle_cnt++;
@@ -5316,7 +5594,9 @@ void dltdoa_rx_step(void)
     if (target_rr < DLTDOA_MIN_ACTIVE_ROUNDS) target_rr = DLTDOA_MIN_ACTIVE_ROUNDS;
     if (target_rr > DLTDOA_MAX_ZONE_SLOTS) target_rr = DLTDOA_MAX_ZONE_SLOTS;
     uint32_t active_win_ms = (uint32_t)target_rr * 20U;
-    if (active_win_ms > DLTDOA_MAX_ACTIVE_WINDOW_MS) active_win_ms = DLTDOA_MAX_ACTIVE_WINDOW_MS;
+    /* Keep continuous 4 Hz RX window <= 210 ms unless R11 is actually active so offline solve + 17 ms wake lead never misses next R0 Poll */
+    uint32_t win_cap_ms = (is_disc_blk && s_max_seen_rr < 10U) ? 210U : DLTDOA_MAX_ACTIVE_WINDOW_MS;
+    if (active_win_ms > win_cap_ms) active_win_ms = win_cap_ms;
 
     TickType_t target_block0 = s_last_poll_tick + dltdoa_ms_to_rtc_ticks(period_ms);
     TickType_t target_wake   = target_block0 - dltdoa_ms_to_rtc_ticks(wake_lead_ms);
